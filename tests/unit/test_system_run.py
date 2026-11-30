@@ -304,7 +304,7 @@ def test_parallel_backends_do_not_reconfigure_each_others_default_build(
             assert digest == hashlib.sha256(Path(path).read_bytes()).hexdigest()
 
 
-@pytest.mark.parametrize("mutation", ["binary", "runtime", "failure", "none"])
+@pytest.mark.parametrize("mutation", ["binary", "runtime", "header", "failure", "none"])
 def test_run_execution_receipt_binds_actual_inputs_and_invalidates_old_success(
     project, monkeypatch, mutation
 ):
@@ -312,9 +312,13 @@ def test_run_execution_receipt_binds_actual_inputs_and_invalidates_old_success(
     build.mkdir()
     execution = build / "run-execution.json"
     execution.write_text('{"status":"success","stale":true}\n')
-    runtime = prefix / "lib/libpyc6_runtime.a"
+    runtime = prefix / "archives/libpyc6_runtime.a"
     runtime.parent.mkdir()
     runtime.write_bytes(b"runtime archive before run\n")
+    include = prefix / "headers"
+    pool = include / "gfsim/WorkExecutor.h"
+    pool.parent.mkdir(parents=True)
+    pool.write_bytes(b"header before run\n")
     executed = []
 
     def invoke(command, **_kwargs):
@@ -323,6 +327,9 @@ def test_run_execution_receipt_binds_actual_inputs_and_invalidates_old_success(
                 _write_generated_bundle(build, "cpp")
             elif command[-1] == "pycircuit_sim":
                 _write_simulation_binary(Path(command[2]))
+                (Path(command[2]) / "runtime-inputs.txt").write_text(
+                    f"{runtime}\n{include}\n"
+                )
         elif Path(command[0]).name == "pycircuit_sim":
             executed.append(command)
             assert not execution.exists()
@@ -331,12 +338,14 @@ def test_run_execution_receipt_binds_actual_inputs_and_invalidates_old_success(
             if mutation in {"binary", "runtime"}:
                 selected = Path(command[0]) if mutation == "binary" else runtime
                 selected.write_bytes(b"changed during binary execution\n")
+            if mutation == "header":
+                pool.write_bytes(b"changed during binary execution\n")
 
     monkeypatch.setattr(_run, "_invoke", invoke)
     if mutation == "failure":
         with pytest.raises(_DriverError, match="execution failed"):
             _run.run_command(**_arguments(source, prefix, build))
-    elif mutation in {"binary", "runtime"}:
+    elif mutation != "none":
         with pytest.raises(_DriverError, match="inputs changed during the run"):
             _run.run_command(**_arguments(source, prefix, build))
     else:
@@ -346,17 +355,22 @@ def test_run_execution_receipt_binds_actual_inputs_and_invalidates_old_success(
     assert "stale" not in receipt
     assert receipt["command"] == executed[0]
     assert str(runtime) in receipt["inputs"]
+    assert str(pool) in receipt["inputs"]
     if mutation == "failure":
         assert receipt["status"] == "failed"
         assert "execution failed (7)" in receipt["error"]
-    elif mutation in {"binary", "runtime"}:
+    elif mutation != "none":
         assert receipt["status"] == "changed"
         changed = {
             path
             for path, digest in receipt["inputs"].items()
             if digest != receipt["inputs_after"][path]
         }
-        assert changed == {executed[0][0] if mutation == "binary" else str(runtime)}
+        assert changed == {
+            {"binary": executed[0][0], "runtime": str(runtime), "header": str(pool)}[
+                mutation
+            ]
+        }
     else:
         assert receipt["status"] == "success"
         assert receipt["inputs"] == receipt["inputs_after"]
@@ -425,6 +439,9 @@ def test_finite_samples_use_bound_actual_backend_without_cycle_override(
     )
     path.write_text(json.dumps(receipt))
     binary = _write_simulation_binary(build / "simulation" / target)
+    prior_sdk = binary.parent.parent / "runtime-inputs.txt"
+    if target == "cpp":
+        prior_sdk.write_text("/removed/old-sdk.a\n/removed/old-headers\n")
     if target == "verilog":
         compiler, runner = prefix / "iverilog", prefix / "vvp"
         compiler.write_text("four-state compiler")
@@ -454,6 +471,7 @@ def test_finite_samples_use_bound_actual_backend_without_cycle_override(
     else:
         assert calls[-1] == [str(binary), "--workers", "1"]
         assert executed["backend"] == "cpp"
+        assert not prior_sdk.exists()
 
 
 def test_generated_system_cmake_requires_four_state_tools_only_when_needed():

@@ -91,6 +91,25 @@ pycircuit-emit final.mlir --target cpp > final-cpp.json
 pycircuit-emit final.mlir --target verilog > rtl.json
 ```
 
+Use `pyc_dut(workers)` or a generated System's `--workers` option to let a
+behavioral model dispatch eligible sibling module preparations through the
+built-in `gfsim::WorkExecutor`. The compiler follows the existing field
+dependencies and groups sibling calls that use frozen arguments and disjoint
+instance storage.
+The model freezes required inputs from committed state and local-occupancy
+FIFOs before dispatch. It joins all tasks before the existing checks and
+commit sequence.
+An output with availability that can be read before its instance prepares
+keeps that instance in serial evaluation, preserving retry order after a
+failed sample.
+The estimate counts live Boolean and arithmetic operations in straight-line
+Rules, including scalar operations and values that feed whole-state writes.
+It uses committed clock history to include work gated by a valid, non-reset
+rising edge. Estimates omit work behind guards or resource admission, and
+calibration accounts for dispatch and the coordinator's argument and edge
+checks. With one worker or insufficient estimated work, the model calls the
+preparation functions directly.
+
 Behavioral C++ generation can recover an indexed `gfir.write` from a whole
 Struct assignment when SSA and verified module bindings prove that the Table
 field performs one indexed update on the same committed Table. The rewrite
@@ -111,6 +130,27 @@ consumer, and each selected Table row retains its own knownness check.
 For an eligible unsampled Rule with direct local Method calls, the native path
 checks inputs and state once. The Methods share one private candidate frame,
 which supplies proposals to the existing commit path.
+
+Behavioral C++ can keep intermediate values in a straight-line wide bit region
+as packed values. It tests the actual SSA inputs once and evaluates known
+data in `Bits` until a result leaves the region. The same region uses the
+existing four-state operations when an input contains X or Z. A statically
+profitable region at the top level of a Rule may retain its pure results in
+its Module instance. The cache key follows live inputs to the region's
+exported results and compares their complete value, known and Z planes.
+Parallel preparation counts work guaranteed on a cache hit. Rule admission,
+checks and candidate writes run at their usual sampling points.
+
+Behavioral C++ writes a complete packed root output as one value when its
+verified layout has a single leaf covering the port. For a partial field it
+updates the corresponding slice. Work publishes the sampled value to the
+public port. Xfer commits the private state after system-wide checks.
+
+A root-owned native record with exclusive access updates a committed value
+plane on known writes. Scalar and Table row reads can use the committed
+fields directly. A whole-record read or a four-state partial edit refreshes
+the packed mirror when it needs that value. The next Work still publishes
+the full value of any whole-record output, including all four-state planes.
 
 An eligible wide Struct with one local writer uses fields and Table rows for
 committed state. Ordered writes stage the affected fields and row edits. A

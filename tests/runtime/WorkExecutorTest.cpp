@@ -7,6 +7,7 @@
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
+#include <memory>
 #include <mutex>
 #include <stdexcept>
 #include <string>
@@ -121,6 +122,24 @@ TEST(WorkExecutorTest, EveryTaskFinishesAndEarliestIndexFailureWins) {
         EXPECT_EQ(count.load(), run + 1);
     }
   }
+}
+
+TEST(WorkExecutorTest, FailedBatchReleasesCallbackExceptions) {
+  struct Failure {
+    std::shared_ptr<int> payload;
+  };
+  auto first = std::make_shared<int>(1);
+  auto second = std::make_shared<int>(2);
+  std::weak_ptr<int> firstLifetime = first, secondLifetime = second;
+  auto work = [](void *ptr) {
+    throw Failure{std::move(*static_cast<std::shared_ptr<int> *>(ptr))};
+  };
+  const std::array tasks{gfsim::WorkItem{&first, work},
+                         gfsim::WorkItem{&second, work}};
+  gfsim::WorkExecutor executor(2);
+  EXPECT_THROW(executor.run(tasks), Failure);
+  EXPECT_TRUE(firstLifetime.expired());
+  EXPECT_TRUE(secondLifetime.expired());
 }
 
 TEST(WorkExecutorTest, SamePoolNestedRunCannotDeadlock) {

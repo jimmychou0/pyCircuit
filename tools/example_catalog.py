@@ -206,8 +206,13 @@ def generated(repo: Path, name: str, build: Path) -> tuple[str, dict]:
     )
     verifier = importlib.util.module_from_spec(module_spec)
     module_spec.loader.exec_module(verifier)
+    archive = proof.get("runtime_archive")
     inputs = verifier.bound_inputs(
-        source, build, Path(commands[0]["command"][0]), Path(proof["runtime_include"])
+        source,
+        build,
+        Path(commands[0]["command"][0]),
+        Path(proof["runtime_include"]),
+        Path(archive) if archive is not None else None,
     )
     if inputs.keys() != proof["inputs"].keys():
         raise ValueError("stale verified example source/build input membership changed")
@@ -293,7 +298,9 @@ def generated(repo: Path, name: str, build: Path) -> tuple[str, dict]:
             "",
         ]
     published_proof = {
-        key: value for key, value in proof.items() if key != "runtime_include"
+        key: value
+        for key, value in proof.items()
+        if key not in {"runtime_include", "runtime_archive"}
     }
     metadata = {
         "schema": "pycircuit-generated-example-v1",

@@ -128,6 +128,8 @@ target_link_libraries(pycircuit_modules PUBLIC pycircuit::pyc6_runtime)
             "target_compile_features(pycircuit_sim PRIVATE cxx_std_20)\n"
             'set_target_properties(pycircuit_sim PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/bin")\n'
             "target_link_libraries(pycircuit_sim PRIVATE pycircuit_modules)\n"
+            'file(GENERATE OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/runtime-inputs.txt"\n'
+            '  CONTENT "$<TARGET_FILE:pycircuit::pyc6_runtime>\\n${PYCIRCUIT_RUNTIME_INCLUDE_DIR}\\n")\n'
         )
     return text
 

@@ -342,6 +342,7 @@ function(pycircuit_add_example name)
   add_test(NAME ${name} COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/verify_example.py"
     --source "${CMAKE_CURRENT_SOURCE_DIR}"
     --runner "$<TARGET_FILE:${EX_RUNNER}>" --build "${CMAKE_CURRENT_BINARY_DIR}"
+    --runtime-archive "$<TARGET_FILE:pycircuit::pyc6_runtime>"
     --include "${PYCIRCUIT_RUNTIME_INCLUDE_DIR}" --verilator "${VERILATOR_EXECUTABLE}"
     --timeout "${EX_TIMEOUT_SECONDS}")
   if(NOT DEFINED PYC_EXAMPLE_LABELS)

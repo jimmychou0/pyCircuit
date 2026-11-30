@@ -278,6 +278,9 @@ def run_command(
             "run requires a source @system root; a module emits a reusable design"
         )
     binary_build = build / "simulation" / target
+    cpp_runtime = binary_build / "runtime-inputs.txt"
+    if target == "cpp":
+        cpp_runtime.unlink(missing_ok=True)
     _invoke(
         [
             "cmake",
@@ -335,7 +338,13 @@ def run_command(
         "sampling_epochs": expected_epochs,
         "executable": str(executable),
     }
-    candidates.extend(sorted(installed.glob("lib*/*pyc6_runtime*")))
+    if target == "cpp" and cpp_runtime.is_file():
+        archive, include = map(Path, cpp_runtime.read_text().splitlines())
+        candidates.extend([cpp_runtime, archive])
+        candidates.extend(sorted((include / "gfsim").glob("*.h")))
+    else:
+        # An older selected SDK may generate a CMake build without this file.
+        candidates.extend(sorted(installed.glob("lib*/*pyc6_runtime*")))
     candidates.append(generated / "generated.json")
     for item in receipt["files"]:
         relative = Path(item["path"])

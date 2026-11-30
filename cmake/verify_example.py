@@ -17,9 +17,20 @@ def digest(path):
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
-def bound_inputs(source, build, runner, include):
-    """Bind the real source, generated payloads, runner and RTL primitives."""
+def runtime_inputs(include):
     inputs = {}
+    for path in sorted((include / "verilog").glob("*.v")):
+        inputs["runtime-rtl/" + path.name] = digest(path)
+    for path in sorted((include / "gfsim").glob("*.h")):
+        inputs["runtime-cpp/" + path.relative_to(include).as_posix()] = digest(path)
+    return inputs
+
+
+def bound_inputs(source, build, runner, include, runtime_archive=None):
+    """Bind the real source, generated payloads, runner and Runtime headers."""
+    inputs = runtime_inputs(include)
+    if runtime_archive is not None:
+        inputs["runtime-cpp/" + runtime_archive.name] = digest(runtime_archive)
     suffixes = {".py", ".cpp", ".hpp", ".h", ".sv", ".v", ".json", ".cmake", ".toml"}
     for path in sorted(source.rglob("*")):
         if (
@@ -44,8 +55,6 @@ def bound_inputs(source, build, runner, include):
     for path in sorted((build / "units").rglob("*")):
         if path.is_file() and path.suffix in {".ac", ".json", ".d"}:
             inputs["build/" + path.relative_to(build).as_posix()] = digest(path)
-    for path in sorted((include / "verilog").glob("*.v")):
-        inputs["runtime-rtl/" + path.name] = digest(path)
     inputs["runner"] = digest(runner)
     return inputs
 
@@ -71,7 +80,9 @@ def epoch_number(value):
     return None
 
 
-def verify(source, build, runner, include, verilator, timeout=180):
+def verify(
+    source, build, runner, include, verilator, timeout=180, runtime_archive=None
+):
     (build / "verification.json").unlink(missing_ok=True)
     timeout = positive_timeout(timeout)
     commands = []
@@ -120,7 +131,7 @@ def verify(source, build, runner, include, verilator, timeout=180):
             if line.startswith(("WORK ", "FRAME ", "FAILURE ", "CASES "))
         ]
 
-    inputs_before = bound_inputs(source, build, runner, include)
+    inputs_before = bound_inputs(source, build, runner, include, runtime_archive)
     serial = run(
         [str(runner), "--config", str(source / "config.json"), "--workers", "1"],
         "serial",
@@ -170,7 +181,7 @@ def verify(source, build, runner, include, verilator, timeout=180):
     rtl_trace = [line for line in rtl_trace if line.startswith("WORK ")]
     assert rtl_trace == serial, "C++/RTL Work snapshot mismatch"
     assert (
-        bound_inputs(source, build, runner, include) == inputs_before
+        bound_inputs(source, build, runner, include, runtime_archive) == inputs_before
     ), "example inputs changed during verification"
     (build / "verification.json").write_text(
         json.dumps(
@@ -178,6 +189,9 @@ def verify(source, build, runner, include, verilator, timeout=180):
                 "schema": "pycircuit-example-verification-v1",
                 "inputs": inputs_before,
                 "runtime_include": str(include),
+                **(
+                    {"runtime_archive": str(runtime_archive)} if runtime_archive else {}
+                ),
                 "execution_sha256": digest(build / "execution.json"),
                 "work_samples": len(serial),
                 "native_check_records": len(native_checks),
@@ -372,14 +386,12 @@ def verify_system(source, build, driver, include, toolchain, cycles, timeout):
     expected_epochs = None
 
     def immutable_inputs():
-        bound = {}
+        bound = runtime_inputs(include)
         for path in sorted(source.rglob("*")):
             if path.is_file() and (
                 path.suffix in {".py", ".cmake"} or path.name == "CMakeLists.txt"
             ):
                 bound["source/" + path.relative_to(source).as_posix()] = digest(path)
-        for path in sorted((include / "verilog").glob("*.v")):
-            bound["runtime-rtl/" + path.name] = digest(path)
         for name in (
             "pycircuit",
             "pycircuit-source-unit",
@@ -727,6 +739,7 @@ def main():
     parser = argparse.ArgumentParser()
     for name in ("runner", "build", "include", "verilator", "source"):
         parser.add_argument("--" + name, required=True)
+    parser.add_argument("--runtime-archive", type=Path)
     parser.add_argument(
         "--timeout",
         type=positive_timeout,
@@ -741,6 +754,9 @@ def main():
         Path(args.include).resolve(),
         args.verilator,
         timeout=args.timeout,
+        runtime_archive=(
+            args.runtime_archive.resolve() if args.runtime_archive else None
+        ),
     )
 
 
