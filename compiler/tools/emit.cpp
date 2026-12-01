@@ -7,6 +7,7 @@
 #include "Compiler/FinalCppSourceParts.h"
 #include "Compiler/FinalSourceMap.h"
 #include "Compiler/FinalVerilogSourceParts.h"
+#include "mlir/IR/Diagnostics.h"
 #include "mlir/IR/Verifier.h"
 #include "mlir/Parser/Parser.h"
 #include "pycircuit/Dialect/ACIR/ACIRDialect.h"
@@ -113,6 +114,29 @@ LogicalResult emitStructuredCpp(ModuleOp package, StringRef format) {
     program = acir::gfir::analyzeStructured(package);
     if (failed(program))
       return failure();
+  }
+  OwningOpRef<ModuleOp> unprojected;
+  if (llvm::any_of(program->definitions, [](const auto &definition) {
+        return !definition.clockedCalls.empty();
+      })) {
+    unprojected = package.clone();
+    if (acir::gfir::projectStructuredStateReads(package, *program)) {
+      auto projected = [&] {
+        ScopedDiagnosticHandler quiet(package.getContext(), [](Diagnostic &) {
+          return success();
+        });
+        return acir::gfir::analyzeStructured(package);
+      }();
+      if (succeeded(projected)) {
+        program = std::move(projected);
+      } else {
+        // The optional expansion may exceed the structured analysis budget.
+        package = *unprojected;
+        program = acir::gfir::analyzeStructured(package);
+        if (failed(program))
+          return failure();
+      }
+    }
   }
   auto parts = acir::compiler::emitBehavioralCpp(package, *program);
   if (failed(parts))

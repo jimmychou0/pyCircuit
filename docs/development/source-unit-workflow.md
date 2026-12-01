@@ -113,8 +113,11 @@ preparation functions directly.
 Behavioral C++ generation can recover an indexed `gfir.write` from a whole
 Struct assignment when SSA and verified module bindings prove that the Table
 field performs one indexed update on the same committed Table. The rewrite
-preserves sibling field writes and four-state guard and index semantics. The
-emitter verifies the rewritten package before emission. To inspect it or use
+preserves sibling field writes and four-state guard and index semantics.
+Recovery reaches private state owners through clocked Module calls, including
+definitions instantiated more than once. A pure producer whose signature is
+extended must have a single static instance in the package. The emitter
+verifies the rewritten package before emission. To inspect it or use
 it as input to hardware lowering, run
 `pycircuit-opt verified.gfir.mlir --gfir-recover-row-write -o recovered.gfir.mlir`.
 
@@ -145,6 +148,20 @@ Behavioral C++ writes a complete packed root output as one value when its
 verified layout has a single leaf covering the port. For a partial field it
 updates the corresponding slice. Work publishes the sampled value to the
 public port. Xfer commits the private state after system-wide checks.
+
+Behavioral emission can forward a committed scalar field or a constant,
+in-range Table row from the private Module that owns the state. The compiler
+follows the uses of the original instance result, extends that private
+signature consistently across instances, and retains any live aggregate
+consumers. The public root signature and the original hardware path use the
+same verified input package.
+
+An eligible child record maintains the committed value plane on known
+writes. Its owner materializes any packed state needed for a partial
+four-state update. A whole-value read returns a snapshot without modifying
+the child, so concurrent preparation can read committed fields and snapshots
+while a separate candidate is prepared. The normal Xfer publishes that
+candidate after system checks.
 
 A root-owned native record with exclusive access updates a committed value
 plane on known writes. Scalar and Table row reads can use the committed

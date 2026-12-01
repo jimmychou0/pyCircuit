@@ -584,6 +584,7 @@ struct WholeOutput {
   // prepared output already have the lifetime of this Work invocation.
   std::string source;
   bool snapshot;
+  bool state;
 };
 
 struct WholeInput {
@@ -765,6 +766,7 @@ private:
   LogicalResult planWholeInputs();
   const WholeInput *wholeInput(const gfir::StructuredDefinition &definition) const;
   LogicalResult planRecordStates();
+  bool sharedRecordMirror(const gfir::StructuredDefinition &definition) const;
   const RecordStateLayout *recordLayout(
       const gfir::StructuredDefinition &definition, unsigned state) const;
   const RecordFieldLayout *recordFieldLayout(
@@ -774,7 +776,7 @@ private:
       StringRef instancePrefix) const;
   void declareRecordState(raw_ostream &out, const RecordStateLayout &layout,
                           StringRef payload, unsigned state, const KnownRecordPlan *known,
-                          bool deferMirror);
+                          bool deferMirror, bool sharedMirror);
   void emitRecordWrite(raw_ostream &out, const RecordStateLayout &layout,
                        gfir::WriteOp write, const gfir::StructuredWritePath &path,
                        StringRef frame, const llvm::DenseMap<Value, std::string> &values);
@@ -963,7 +965,7 @@ LogicalResult BehavioralEmitter::planWholeOutputs() {
       if (failed(type))
         return failure();
       wholeOutputs[index].try_emplace(port, WholeOutput{std::move(*type),
-                                                       std::move(source), snapshot});
+                                                       std::move(source), snapshot, first.state.has_value()});
     }
   }
   return success();
@@ -1191,8 +1193,11 @@ LogicalResult BehavioralEmitter::declareModule(raw_ostream &out, unsigned index)
     if (whole == wide.end())
       continue;
     const auto &value = whole->second;
-    out << "  const " << value.type << " &" << wholeOutputName(port)
-        << "() const noexcept { return "
+    if (value.state && sharedRecordMirror(definition))
+      out << "  " << value.type << " ";
+    else
+      out << "  const " << value.type << " &";
+    out << wholeOutputName(port) << "() const noexcept { return "
         << (value.snapshot ? wholeSnapshotName(port) : value.source) << "; }\n";
   }
   if (isClocked(definition)) {
