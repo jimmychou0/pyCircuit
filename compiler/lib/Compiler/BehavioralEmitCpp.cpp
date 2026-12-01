@@ -7,6 +7,7 @@
 #include "llvm/ADT/DenseSet.h"
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/ADT/STLFunctionalExtras.h"
+#include "llvm/ADT/StringExtras.h"
 #include "llvm/ADT/StringSwitch.h"
 #include "llvm/Support/JSON.h"
 #include "llvm/Support/raw_ostream.h"
@@ -26,7 +27,6 @@ namespace {
 #include "BehavioralCppSupport.inc"
 
 std::string wireName(unsigned index) { return "value_" + std::to_string(index); }
-std::string moduleName(unsigned index) { return "pyc_gfir_module_" + std::to_string(index); }
 std::string functionName(unsigned index) { return "output_" + std::to_string(index); }
 std::string carrier(unsigned width) { return "gfsim::FourState<" + std::to_string(width) + ">"; }
 std::string stateName(unsigned index) { return "pyc_state_" + std::to_string(index); }
@@ -718,8 +718,17 @@ void pureAvailabilitySignature(raw_ostream &out, const gfir::StructuredDefinitio
 
 class BehavioralEmitter {
 public:
-  BehavioralEmitter(ModuleOp package, const gfir::StructuredProgram &program)
-      : program(program), analysis(package), common(package, analysis) {}
+  BehavioralEmitter(ModuleOp package, const gfir::StructuredProgram &program, bool knownPureEntry)
+      : program(program), knownPureEntry(knownPureEntry), analysis(package), common(package, analysis) {}
+  // Pure entries can be linked from independently generated root packages.
+  std::string moduleName(unsigned index) const {
+    auto name = "pyc_gfir_module_" + std::to_string(index);
+    if (knownPureEntry) {
+      auto module = program.definitions[program.rootIndex].module;
+      name += "_" + llvm::toHex(module.getSymName());
+    }
+    return name;
+  }
   FailureOr<FinalCppSourceParts> emit();
 
 private:
@@ -749,7 +758,8 @@ private:
                                       const OutputGroup &group, ArrayRef<unsigned> roots,
                                       SmallVectorImpl<unsigned> *checkedInputs = nullptr,
                                       SmallVectorImpl<unsigned> *nativeTables = nullptr,
-                                      bool scalarResult = false);
+                                      bool scalarResult = false,
+                                      std::optional<ArrayRef<std::string>> portNames = std::nullopt);
   FailureOr<bool> emitNativeCaptures(raw_ostream &out,
                                      const gfir::StructuredDefinition &definition,
                                      const gfir::StructuredRule &rule,
@@ -786,6 +796,8 @@ private:
   LogicalResult emitOutput(raw_ostream &out, unsigned index, unsigned result);
   LogicalResult emitModule(raw_ostream &out, unsigned index, raw_ostream *header);
   LogicalResult emitRoot(FinalCppSourceGroup &group, bool inlineWork);
+  LogicalResult emitKnownPureRoot(raw_ostream &header, raw_ostream &work,
+                                  ArrayRef<std::string> inputs, ArrayRef<std::string> outputs);
   FailureOr<std::string> emitObservationMetadata(
       const gfir::StructuredDefinition &definition);
   FailureOr<FinalCppSourceGroup *> getGroup(gfir::ModuleOp module);
@@ -875,6 +887,7 @@ private:
                               StringRef name, bool memoized, raw_ostream *header);
 
   const gfir::StructuredProgram &program;
+  bool knownPureEntry;
   ac::HardwareAnalysis analysis;
   HardwareEmitContext common;
   TableWireTypes tableWireTypes;
@@ -1728,8 +1741,8 @@ FailureOr<FinalCppSourceParts> BehavioralEmitter::emit() {
 } // namespace
 
 FailureOr<FinalCppSourceParts>
-emitBehavioralCpp(ModuleOp package, const gfir::StructuredProgram &program) {
-  return BehavioralEmitter(package, program).emit();
+emitBehavioralCpp(ModuleOp package, const gfir::StructuredProgram &program, bool knownPureEntry) {
+  return BehavioralEmitter(package, program, knownPureEntry).emit();
 }
 
 } // namespace acir::compiler

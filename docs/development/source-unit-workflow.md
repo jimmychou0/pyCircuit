@@ -73,6 +73,19 @@ DUT uses ordinary `SimSystem::AddModule` registration and the same installed
 Runtime as final C++. The hardware path verifies physical storage and controls in
 HWIR before emitting final C++ or Verilog.
 
+For a combinational root with scalar Bits results, an optional native entry evaluates
+all results in one call. Generate it with `--input-stage gfir --target cpp --cpp-entry
+known-pure`. The generated root exposes `pyc_known_inputs`, `pyc_known_outputs` and
+the static function `pyc_try_evaluate_known(inputs, outputs)`. Fields use the same
+legalized port names and declaration order as the root. Scalar carriers hold up to
+64 bits and are interpreted at the declared GFIR width. A one-dimensional Bits
+Table input borrows its owning gfsim wire for the duration of the call; the caller
+must keep it alive and stable. The native function checks the selected rows and
+publishes every result together on success. A false return preserves the caller's
+output object. For four-state inputs, the ordinary root `Work()` checks scalar
+masks and selects the existing four-state evaluation when needed. The emitter
+diagnoses roots whose result dataflow cannot use this entry.
+
 ```mermaid
 flowchart LR
     G["Closed GFIR package"] --> V["Structured verification"]
