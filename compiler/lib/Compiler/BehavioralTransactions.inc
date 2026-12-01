@@ -1033,7 +1033,9 @@ BehavioralEmitter::declareClocked(raw_ostream &out,
     auto type = common.cppType(variable.getInitial().getType(), variable);
     if (failed(type) || failed(emitInitial(out, variable, index)))
       return failure();
-    if (const auto *layout = recordLayout(definition, index))
+    if (auto found = nativeTables.find(definition.module); found != nativeTables.end())
+      out << found->second.declaration;
+    else if (const auto *layout = recordLayout(definition, index))
       declareRecordState(out, *layout, *type, index, known,
                          deferMirror || sharedMirror, sharedMirror);
     else

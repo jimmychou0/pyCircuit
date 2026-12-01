@@ -86,6 +86,20 @@ output object. For four-state inputs, the ordinary root `Work()` checks scalar
 masks and selects the existing four-state evaluation when needed. The emitter
 diagnoses roots whose result dataflow cannot use this entry.
 
+In the module graph, `ac.table.view` with `kind = "rotate"` reorders the
+rows of a one-dimensional Table of Bits. For length `N` and static offset
+`k`, result row `i` contains source row `(i + k) mod N`, including its X/Z
+bits. A Rule can combine the rotated value with a new sample and write the
+result to a state variable to advance a delay line.
+
+For a privately owned flat record containing a one-dimensional Table of Bits,
+behavioral C++ can keep fully known committed rows and scalar fields in native
+storage across clock edges. It uses this representation for pure whole-record
+updates with a single writer, including choosing between a proposed record and
+the previous state. The clock domain controls publication. A transition with
+X/Z uses the four-state path, and a fully known committed record can re-enter
+native storage after reset or another update.
+
 ```mermaid
 flowchart LR
     G["Closed GFIR package"] --> V["Structured verification"]

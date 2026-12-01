@@ -56,6 +56,13 @@ BehavioralEmitter::expression(const gfir::StructuredWire &wire,
     return graphLeaf(wire, read);
   }
   if (wire.state) {
+    if (auto plan = nativeTables.find(definition.module); plan != nativeTables.end()) {
+      auto field = plan->second.stateFields.find(wire.low);
+      if (field != plan->second.stateFields.end() && isa<ac::BitsType>(wire.type))
+        return instancePrefix.str() + stateName(*wire.state) + ".template scalar<" +
+               std::to_string(field->second) + ", " + std::to_string(wire.width) + ", " +
+               std::to_string(wire.low) + ">()";
+    }
     if (auto field = recordField(definition, wire, instancePrefix))
       return *field;
     return graphLeaf(wire, instancePrefix.str() + stateName(*wire.state) + ".value()");
@@ -69,6 +76,14 @@ BehavioralEmitter::expression(const gfir::StructuredWire &wire,
     auto key = graphWire(get.getIndex(), definition, get, wire.dependencies);
     if (failed(key))
       return failure();
+    if (auto plan = nativeTables.find(definition.module); plan != nativeTables.end()) {
+      auto field = plan->second.stateFields.find(packedTable->low);
+      if (field != plan->second.stateFields.end())
+        return instancePrefix.str() + stateName(*packedTable->state) + ".template row<" +
+               std::to_string(field->second) + ", " + std::to_string(wire.width) + ", " +
+               std::to_string(packedTable->width / wire.width) + ", " +
+               std::to_string(packedTable->low) + ">(" + *key + ")";
+    }
     if (auto field = recordField(definition, *packedTable, instancePrefix))
       return graphLeaf(wire, "std::get<0>(pyc_behavior::lookup(" + *field + ", " + *key + "))");
     auto type = graphType(*packedTable, tableWireTypes);
@@ -78,7 +93,7 @@ BehavioralEmitter::expression(const gfir::StructuredWire &wire,
                  *key + "))";
     return graphLeaf(wire, value);
   }
-  if (isa<ac::TableSplatOp, ac::TableGetOp, ac::TableMapOp>(op)) {
+  if (isa<ac::TableSplatOp, ac::TableGetOp, ac::TableMapOp, ac::TableViewOp>(op)) {
     SmallVector<std::string> operands;
     for (Value value : op->getOperands()) {
       auto operand = graphWire(value, definition, op, wire.dependencies);

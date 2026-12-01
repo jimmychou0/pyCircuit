@@ -777,6 +777,13 @@ private:
   const WholeInput *wholeInput(const gfir::StructuredDefinition &definition) const;
   LogicalResult planRecordStates();
   bool sharedRecordMirror(const gfir::StructuredDefinition &definition) const;
+  void planNativeTables();
+  struct NativeTablePlan {
+    std::string declaration, preparation;
+    llvm::DenseMap<unsigned, unsigned> stateFields;
+  };
+  std::optional<NativeTablePlan> nativeTablePlan(const gfir::StructuredDefinition &definition);
+  llvm::DenseMap<Operation *, NativeTablePlan> nativeTables;
   const RecordStateLayout *recordLayout(
       const gfir::StructuredDefinition &definition, unsigned state) const;
   const RecordFieldLayout *recordFieldLayout(
@@ -915,6 +922,7 @@ private:
 };
 
 #include "BehavioralRecordState.inc"
+#include "BehavioralNativeTableState.inc"
 #include "BehavioralKnownRecord.inc"
 
 #include "BehavioralBatches.inc"
@@ -1488,6 +1496,15 @@ BehavioralEmitter::valueExpression(Value result, ArrayRef<std::string> args) {
       return failure();
     return "pyc_behavior::splat<" + std::to_string(*size) + ">(" + args.front() + ")";
   }
+  if (auto view = dyn_cast<ac::TableViewOp>(op)) {
+    // A rank-one rotation maps dst[i] to src[(i + offset) % size].
+    auto offset = analysis.getViewSourceOrdinal(view, 0, {});
+    if (failed(offset))
+      return failure();
+    if (*offset == 0)
+      return args.front();
+    return "pyc_behavior::rotate<" + std::to_string(*offset) + ">(" + args.front() + ")";
+  }
   if (auto map = dyn_cast<ac::TableMapOp>(op))
     return tableMapExpression(map, cast<OpResult>(result).getResultNumber(), args);
   if (isa<ac::TableGetOp>(op)) {
@@ -1663,6 +1680,7 @@ FailureOr<FinalCppSourceParts> BehavioralEmitter::emit() {
   for (const auto &definition : program.definitions)
     usedOutputs.emplace_back(definition.outputs.size());
   groupWorkRemaining.resize(program.definitions.size());
+  planNativeTables();
   planPrivatePreparation();
   for (auto [index, definition] : llvm::enumerate(program.definitions))
     for (const auto &output : definition.outputs) {
@@ -1686,7 +1704,7 @@ FailureOr<FinalCppSourceParts> BehavioralEmitter::emit() {
   bool usesModelSupport = llvm::any_of(program.definitions, [](const auto &definition) {
     return isClocked(definition) || llvm::any_of(definition.wires,
         [](const gfir::StructuredWire &wire) {
-          return isa_and_nonnull<ac::TableSplatOp, ac::TableGetOp, ac::TableMapOp>(
+          return isa_and_nonnull<ac::TableSplatOp, ac::TableGetOp, ac::TableMapOp, ac::TableViewOp>(
               wire.endpoint.value.getDefiningOp());
         });
   });
@@ -1696,6 +1714,8 @@ FailureOr<FinalCppSourceParts> BehavioralEmitter::emit() {
     parts.supportHeader += "#include <gfsim/sampled_clock.h>\n";
   if (usesModelSupport)
     parts.supportHeader += behavioralCppSupport.str();
+  if (!nativeTables.empty())
+    parts.supportHeader += nativeTableSupport.str();
   if (!recordLayouts.empty())
     parts.supportHeader += behavioralRecordSupport.str();
   if (system)

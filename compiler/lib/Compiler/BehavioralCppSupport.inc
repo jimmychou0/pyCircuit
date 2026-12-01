@@ -178,6 +178,7 @@ constexpr llvm::StringLiteral behavioralCppSupport = R"cpp(#include <gfsim/byte_
 #include <gfsim/fifo.h>
 #include <gfsim/sync_mem.h>
 
+#include <algorithm>
 #include <array>
 #include <bit>
 #include <cstdint>
@@ -402,6 +403,15 @@ wire<table<T, Size>> splat(const wire<T> &element) noexcept {
   wire<table<T, Size>> result;
   for (std::size_t row = 0; row < Size; ++row)
     result.element(row) = element;
+  return result;
+}
+
+template <std::size_t Offset, class T, std::size_t Size>
+wire<table<T, Size>> rotate(const wire<table<T, Size>> &source) noexcept {
+  static_assert(Offset < Size);
+  wire<table<T, Size>> result;
+  std::rotate_copy(source.data(), source.data() + Offset, source.data() + Size,
+                   result.data());
   return result;
 }
 
