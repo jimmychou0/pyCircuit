@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import functools
 import json
 import subprocess
 import tempfile
@@ -9,7 +10,11 @@ from collections.abc import Mapping
 from pathlib import Path
 
 from ._driver import _DriverError, _validate_published_program
-from ._generated_bundle import _execution_metadata, _relative_file_path
+from ._generated_bundle import (
+    _execution_metadata,
+    _read_generated_bundle,
+    _relative_file_path,
+)
 from ._native_verify import native_helper, verify_program_owner
 from ._publication import (
     _paths_conflict,
@@ -18,6 +23,7 @@ from ._publication import (
     _publication_owner_generated,
     _PublicationInput,
     _PublicationOutput,
+    _PublicationResult,
     _publish_directory,
     _read_journal,
     _require_initialized_control,
@@ -181,6 +187,12 @@ def _target_files(payload: dict, target: str):
             json.dumps(payload["port_availability"], separators=(",", ":")) + "\n",
             "runtime-glue",
         )
+    if "functional_plan" in payload:
+        add(
+            "functional-plan.json",
+            json.dumps(payload["functional_plan"], separators=(",", ":")) + "\n",
+            "runtime-glue",
+        )
     simulation = bool(
         payload.get("simulation_main")
         if target == "cpp"
@@ -262,6 +274,8 @@ def emit_command(
     output: str | Path,
     replace: bool = False,
     rtl_mode: str = "managed",
+    atomic_step_emitter: Path | None = None,
+    timeout: int | None = None,
 ):
     if target not in {"cpp", "verilog"}:
         raise _DriverError("emit target must be cpp or verilog")
@@ -277,7 +291,12 @@ def emit_command(
         raise _DriverError("emit input and output paths overlap")
     if destination.exists() or destination.is_symlink():
         _require_initialized_control(_paths_for(destination, fs), fs)
-    helper = native_helper("emit")
+    helper = atomic_step_emitter or native_helper("emit")
+    validate = (
+        functools.partial(_validate_emitted_bundle, emitter=helper, timeout=timeout)
+        if atomic_step_emitter
+        else _validate_emitted_bundle
+    )
     control = _paths_for(source, fs).control
     with tempfile.TemporaryDirectory(prefix="pycircuit-emit-") as temporary:
         saved = Path(temporary) / "design_top.ac"
@@ -306,7 +325,7 @@ def emit_command(
                     continue
             with _publication_lock_set(
                 inputs=inputs,
-                outputs=[_PublicationOutput(destination, _validate_emitted_bundle)],
+                outputs=[_PublicationOutput(destination, validate)],
                 filesystem=fs,
             ) as locks:
                 if inputs:
@@ -316,14 +335,21 @@ def emit_command(
                 saved.write_bytes(snapshot)
                 emitted = subprocess.run(
                     [str(helper), str(saved), "--target", target]
-                    + (["--rtl-mode", rtl_mode] if target == "verilog" else []),
+                    + (["--rtl-mode", rtl_mode] if target == "verilog" else [])
+                    + (
+                        ["--input-stage", "gfir", "--cpp-entry", "atomic-step"]
+                        if atomic_step_emitter
+                        else []
+                    ),
                     capture_output=True,
+                    timeout=timeout,
                     text=True,
                     check=False,
                 )
                 if emitted.returncode:
                     detail = " ".join((emitted.stderr or emitted.stdout).split())
-                    raise _DriverError(f"native emit rejected final design: {detail}")
+                    stage = "GFIR" if atomic_step_emitter else "final design"
+                    raise _DriverError(f"native emit rejected {stage}: {detail}")
                 payload = json.loads(emitted.stdout)
                 files, receipt = _target_files(payload, target)
                 owner = _publication_owner_generated(
@@ -332,22 +358,32 @@ def emit_command(
                     target=target,
                 )
 
-                def build(stage: Path, files=files, receipt=receipt):
+                receipt_bytes = (
+                    json.dumps(receipt, ensure_ascii=False, separators=(",", ":"))
+                    + "\n"
+                ).encode("utf-8")
+                if atomic_step_emitter and fs.kind(destination) == "directory":
+                    prior = _read_generated_bundle(destination, owner, fs)
+                    if prior.receipt == receipt_bytes and dict(prior.files) == {
+                        relative: text.encode("utf-8")
+                        for relative, (text, _role) in files.items()
+                    }:
+                        # Keep the identical generated sources and the existing
+                        # native build current across input-only replays.
+                        return _PublicationResult(committed=False)
+
+                def build(stage: Path, files=files, receipt_bytes=receipt_bytes):
                     for relative, (text, _role) in files.items():
                         path = stage / relative
                         path.parent.mkdir(parents=True, exist_ok=True)
-                        path.write_text(text, encoding="utf-8")
-                    (stage / "generated.json").write_text(
-                        json.dumps(receipt, ensure_ascii=False, separators=(",", ":"))
-                        + "\n",
-                        encoding="utf-8",
-                    )
+                        path.write_bytes(text.encode("utf-8"))
+                    (stage / "generated.json").write_bytes(receipt_bytes)
 
                 return _publish_directory(
                     destination,
                     owner=owner,
                     build=build,
-                    validate=_validate_emitted_bundle,
+                    validate=validate,
                     replace=replace,
                     filesystem=fs,
                     locks=locks,

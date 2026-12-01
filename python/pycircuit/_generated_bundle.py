@@ -168,6 +168,7 @@ def _generated_receipt(
         if type(execution) is not dict:
             raise _PublicationError("generated execution model contract is invalid")
         fixed = execution.get("protocol") == "clocked_fixedpoint_v1"
+        atomic = execution.get("protocol") == "atomic_step_v1"
         execution_fields = {"strategy", "protocol", "publication_field"} | (
             {"state_output"} if fixed else set()
         )
@@ -175,10 +176,23 @@ def _generated_receipt(
             set(execution) != execution_fields
             or execution["strategy"] not in {"functional", "timing"}
             or execution["protocol"]
-            not in {"request_response_v1", "system", "clocked_fixedpoint_v1"}
+            not in {
+                "request_response_v1",
+                "system",
+                "clocked_fixedpoint_v1",
+                "atomic_step_v1",
+            }
             or (
                 execution["strategy"] == "functional"
                 and execution["protocol"] == "system"
+            )
+            or (
+                atomic
+                and (
+                    value["target"] != "cpp"
+                    or execution["strategy"] != "functional"
+                    or execution["publication_field"] != ""
+                )
             )
             or type(execution["publication_field"]) is not str
             or (
@@ -246,6 +260,12 @@ def _generated_receipt(
     raw_files = value["files"]
     if type(raw_files) is not list:
         raise _PublicationError("generated.json files must be an array")
+    expects_plan = value.get("execution_model", {}).get("protocol") == "atomic_step_v1"
+    has_plan = {"path": "functional-plan.json", "role": "runtime-glue"} in raw_files
+    if expects_plan != has_plan:
+        raise _PublicationError(
+            "generated functional step plan does not match its protocol"
+        )
     files: list[tuple[str, str]] = []
     declared: set[str] = set()
     previous_path: bytes | None = None

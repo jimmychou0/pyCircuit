@@ -1,0 +1,29 @@
+#origin = {site = {definition = @Accumulate, ast_path = []}, expansion = []}
+#loc = {path = "accumulate.py", line = 1 : i64, column = 1 : i64, end_line = 1 : i64, end_column = 2 : i64}
+#u1 = #ac.static_expr<{kind = "literal", value = {kind = "integer", value = #ac.math_int<1>}, origin = #origin, location = #loc}>
+#u2 = #ac.static_expr<{kind = "literal", value = {kind = "integer", value = #ac.math_int<2>}, origin = #origin, location = #loc}>
+#u3 = #ac.static_expr<{kind = "literal", value = {kind = "integer", value = #ac.math_int<3>}, origin = #origin, location = #loc}>
+#u8 = #ac.static_expr<{kind = "literal", value = {kind = "integer", value = #ac.math_int<8>}, origin = #origin, location = #loc}>
+#limit = #ac.static_expr<{kind = "literal", value = {kind = "integer", value = #ac.math_int<28>}, origin = #origin, location = #loc}>
+!Index = !ac.bits<#u2>
+!Byte = !ac.bits<#u8>
+!Bit = !ac.bits<#u1>
+!Rows = !ac.table<[#u3], !Byte>
+
+module attributes {gfir.contract = 1 : i64} {
+  gfir.module @Accumulate(%total: !Byte, %rows: !Rows, %read: !Index, %write: !Index,
+      %update: !Bit, %data: !Byte) -> (!Byte, !Bit, !Index, !Byte, !Bit, !Byte)
+      attributes {source_owner = {package = "", path = "accumulate.py"},
+                  input_names = ["total", "rows", "read", "write", "update", "data"],
+                  output_names = ["next", "enabled", "index", "value", "done", "old_row"]} {
+    %row, %bound = "ac.table.get"(%rows, %read) : (!Rows, !Index) -> (!Byte, !Bit)
+    %sum = "ac.bits.binary"(%total, %row) {opcode = "add"} : (!Byte, !Byte) -> !Byte
+    %limit = "ac.bits.constant"() {value = #limit} : () -> !Byte
+    %done = "ac.bits.compare"(%sum, %limit) {predicate = "eq"} : (!Byte, !Byte) -> !Bit
+    gfir.yield %sum, %update, %write, %data, %done, %row : !Byte, !Bit, !Index, !Byte, !Bit, !Byte
+  }
+  gfir.root @Accumulate kind "module" {functional_step = {
+    state = [{input = 0 : i64, next = 0 : i64}],
+    tables = [{input = 1 : i64, enable = 1 : i64, index = 2 : i64, value = 3 : i64}],
+    stop = 4 : i64}}
+}

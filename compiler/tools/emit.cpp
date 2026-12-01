@@ -104,10 +104,45 @@ bool structuredNeedsFourState(const acir::gfir::StructuredProgram &program) {
   return false;
 }
 
-LogicalResult emitStructuredCpp(ModuleOp package, StringRef format, bool knownPureEntry) {
+llvm::json::Array sourceMapRows(ArrayRef<acir::compiler::FinalSourceMap> maps) {
+  llvm::json::Array rows;
+  for (const auto &map : maps)
+    rows.emplace_back(llvm::json::Object{{"source", sourceOwner(map.sourceOwner)},
+                                         {"path", map.path}, {"text", map.text}});
+  return rows;
+}
+
+llvm::json::Object functionalPlan(const acir::gfir::StructuredAtomicStep &step,
+                                  const llvm::json::Object &portMap) {
+  auto port = [&](const char *direction, unsigned ordinal, unsigned width) {
+    const auto &row = *(*portMap.getArray(direction))[ordinal].getAsObject();
+    return llvm::json::Object{{"name", *row.getString("name")},
+                              {"wire", *row.getString("wire")}, {"width", width}};
+  };
+  llvm::json::Array inputs, outputs, states, tables;
+  for (auto [i, entry] : llvm::enumerate(step.inputs)) {
+    auto row = port("inputs", i, entry.width);
+    row["rows"] = entry.rows;
+    inputs.emplace_back(std::move(row));
+  }
+  for (auto [i, width] : llvm::enumerate(step.outputWidths))
+    outputs.emplace_back(port("outputs", i, width));
+  for (auto entry : step.states)
+    states.emplace_back(llvm::json::Object{{"input", entry.input}, {"next", entry.next}});
+  for (auto entry : step.tables)
+    tables.emplace_back(llvm::json::Object{
+        {"input", entry.input}, {"enable", entry.enable}, {"index", entry.index}, {"value", entry.value}});
+  return llvm::json::Object{{"inputs", std::move(inputs)}, {"outputs", std::move(outputs)},
+                            {"state", std::move(states)}, {"tables", std::move(tables)},
+                            {"stop", step.stop ? llvm::json::Value(*step.stop) : llvm::json::Value(nullptr)}};
+}
+
+LogicalResult emitStructuredCpp(ModuleOp package, StringRef format, StringRef cppEntry) {
   auto program = acir::gfir::analyzeStructured(package);
   if (failed(program))
     return failure();
+  if (cppEntry == "atomic-step" && !program->atomicStep)
+    return program->root.emitOpError("atomic-step requires a functional_step declaration");
   if (acir::gfir::recoverStructuredRowWrite(package, *program)) {
     if (failed(mlir::verify(package)))
       return failure();
@@ -138,7 +173,7 @@ LogicalResult emitStructuredCpp(ModuleOp package, StringRef format, bool knownPu
       }
     }
   }
-  auto parts = acir::compiler::emitBehavioralCpp(package, *program, knownPureEntry);
+  auto parts = acir::compiler::emitBehavioralCpp(package, *program, !cppEntry.empty());
   if (failed(parts))
     return failure();
   if (format == "source") {
@@ -192,8 +227,26 @@ LogicalResult emitStructuredCpp(ModuleOp package, StringRef format, bool knownPu
       {"source_check_count", parts->sourceCheckCount}, {"simulation_main", parts->simulationMain},
       {"simulation_config", parts->simulationConfig},
       {"port_availability", std::move(*ports)}, {"source_maps", llvm::json::Array{}}};
-  if (knownPureEntry)
-    bundle["cpp_entry"] = "known-pure";
+  if (!cppEntry.empty())
+    bundle["cpp_entry"] = cppEntry;
+  if (cppEntry == "atomic-step") {
+    SmallVector<acir::compiler::FinalSourceMembership> membership;
+    for (const auto &group : parts->sourceGroups) {
+      auto &entry = membership.emplace_back();
+      entry.sourceOwner = group.sourceOwner;
+      entry.generatedFiles.push_back(group.headerPath);
+      if (!group.sourcePath.empty())
+        entry.generatedFiles.push_back(group.sourcePath);
+    }
+    auto maps = acir::compiler::emitStructuredSourceMaps(
+        *program, membership, [&] { return package.emitOpError(); });
+    if (failed(maps))
+      return failure();
+    bundle["source_maps"] = sourceMapRows(*maps);
+    bundle["execution_model"] = llvm::json::Object{
+        {"strategy", "functional"}, {"protocol", "atomic_step_v1"}, {"publication_field", ""}};
+    bundle["functional_plan"] = functionalPlan(*program->atomicStep, *bundle.getObject("port_availability"));
+  }
   llvm::outs() << llvm::formatv("{0:2}\n", llvm::json::Value(std::move(bundle)));
   return success();
 }
@@ -241,11 +294,13 @@ int main(int argc, char **argv) {
       (rtlMode != "managed" && rtlMode != "physical") ||
       (target != "verilog" && rtlMode != "managed") ||
       (!inputStage.empty() && inputStage != "gfir") ||
-      (!cppEntry.empty() && (cppEntry != "known-pure" || inputStage != "gfir")) ||
+      (!cppEntry.empty() && ((cppEntry != "known-pure" && cppEntry != "atomic-step") ||
+                             inputStage != "gfir")) ||
+      (cppEntry == "atomic-step" && format != "json") ||
       (inputStage == "gfir" && target != "cpp")) {
     llvm::errs() << "usage: pycircuit-emit FINAL.ac --target cpp|verilog "
                     "[--format json|source] [--rtl-mode managed|physical]\n"
-                    "       pycircuit-emit GFIR.mlir --input-stage gfir --target cpp [--cpp-entry known-pure]\n";
+                    "       pycircuit-emit GFIR.mlir --input-stage gfir --target cpp [--cpp-entry known-pure|atomic-step]\n";
     return 2;
   }
   bool physical = rtlMode == "physical";
@@ -253,7 +308,7 @@ int main(int argc, char **argv) {
   if (!package)
     return 1;
   if (inputStage == "gfir")
-    return failed(emitStructuredCpp(*package, format, cppEntry == "known-pure")) ? 1 : 0;
+    return failed(emitStructuredCpp(*package, format, cppEntry)) ? 1 : 0;
   if (failed(mlir::verify(*package)))
     return 1;
   acir::ac::HardwareAnalysis analysis(*package);
@@ -450,13 +505,7 @@ int main(int argc, char **argv) {
       acir::compiler::emitFinalSourceMaps(*package, memberships, emitError);
   if (failed(maps))
     return 1;
-  llvm::json::Array rows;
-  for (const auto &map : *maps)
-    rows.emplace_back(
-        llvm::json::Object{{"source", sourceOwner(map.sourceOwner)},
-                           {"path", map.path},
-                           {"text", map.text}});
-  result["source_maps"] = std::move(rows);
+  result["source_maps"] = sourceMapRows(*maps);
   llvm::outs() << llvm::formatv("{0:2}\n",
                                 llvm::json::Value(std::move(result)));
   return 0;

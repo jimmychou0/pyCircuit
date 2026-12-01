@@ -51,6 +51,13 @@ reduction, not a second ISA model or a general latency-zero projection. See the
 [clocked contract](../development/clocked-model-execution.md),
 repository example `examples/clocked_accumulator/README.md`.
 
+A closed structured GFIR module can explicitly declare a pure atomic
+transition. The installed `run --input-stage gfir --execution functional`
+entry executes ordered known-value steps with declared scalar feedback and
+Table row effects. This profile uses GFIR port ordinals and is distinct
+from source-level transport and fixed-point projection.
+[Atomic GFIR step contract](../development/source-unit-workflow.md#run-an-explicitly-declared-atomic-transition)
+
 ## Rule authoring requirements and current admission
 
 The [four-state/System supplement](../rfcs/four-state-system.md) defines explicit

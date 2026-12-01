@@ -305,6 +305,18 @@ struct StructuredDefinition {
   }
 };
 
+/// The explicit feedback and row deltas of a pure root relation, by port ordinal.
+struct StructuredAtomicStep {
+  struct Input { unsigned width; uint64_t rows; };
+  struct State { unsigned input, next; };
+  struct TableWrite { unsigned input, enable, index, value; };
+  llvm::SmallVector<Input, 4> inputs;
+  llvm::SmallVector<unsigned, 4> outputWidths;
+  llvm::SmallVector<State, 2> states;
+  llvm::SmallVector<TableWrite, 2> tables;
+  std::optional<unsigned> stop;
+};
+
 /// Verified facts reference the original, unmodified structured package.
 /// Definitions are in callee-before-caller order. Wire dependencies and output
 /// input summaries index leaf values in their enclosing definition.
@@ -312,6 +324,7 @@ struct StructuredProgram {
   RootOp root;
   mlir::ArrayAttr samples;
   unsigned rootIndex;
+  std::optional<StructuredAtomicStep> atomicStep;
   llvm::SmallVector<StructuredDefinition, 0> definitions;
 };
 

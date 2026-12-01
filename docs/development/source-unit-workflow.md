@@ -310,6 +310,58 @@ constraint format. GFIR verifies the constraint against the actual closed
 storage or element type, including its nominal identity and Boolean or Integer
 domain where present. HWIR uses the verified physical layout.
 
+## Run an explicitly declared atomic transition
+
+A closed GFIR file can select a known-value functional step. The root is a
+pure relation over old state and inputs. The declaration assigns feedback
+and conditional Table row writes by port ordinal. The operation results
+define effects, observations, and optional termination.
+
+```mlir
+gfir.root @Step kind "module" {functional_step = {
+  state = [{input = 0 : i64, next = 0 : i64}],
+  tables = [{input = 1 : i64, enable = 1 : i64, index = 2 : i64, value = 3 : i64}],
+  stop = 4 : i64
+}}
+```
+
+Each scalar state input feeds back from a same-width result. Each mutable
+Table carries one conditional, whole-row update. A Table input absent from
+`tables` is read-only. Table inputs are rank one, with fixed-size Bits rows.
+Results and scalar ports are Bits of 1 to 64 bits. A root can declare zero
+state bindings. A stop result, if supplied, is Bits1 and terminates after
+its step commits. The same ordinary module graph can be independently
+lowered to a combinational hardware relation, with the input and output
+ports for state connected by that hardware's caller.
+
+```sh
+pycircuit run transition.gfir --input-stage gfir --execution functional \
+  --inputs replay.json --build-dir /tmp/transition-run --toolchain "$PYC_TOOLCHAIN_ROOT"
+```
+
+The replay is a JSON object with `initial` and `steps`. Key `initial` by
+port name and provide each scalar state as an unsigned integer and every
+Table as an array of row integers. Each step is an object keyed by the
+remaining scalar input names. A model without external scalar inputs may
+supply a step count instead of an array. Values must fit the declared Bits
+widths. The runtime loads each Table once and borrows it throughout the
+replay. The driver applies bindings and writes reports. The generated
+GFIR kernel computes all states, write controls, indexes, values and
+observations.
+
+The runner writes `results.json` with ordered committed results and final
+mutable state, and `run-execution.json` with execution timings. It checks
+a candidate evaluation and all enabled writes before publishing a step.
+A failed known-value check or enabled out-of-range write produces a failed
+run with the successful prefix and its state. The known-value entry checks
+live Table reads before merging their values through selects. A read can
+therefore report `unsupported_known_path` even if a later select would
+mask its value. This is a runner outcome; a model's architectural trap is
+an ordinary authored result. A caller can initialize a new run from the
+published state, providing the original read-only Tables. The profile
+counts logical steps. Physical cycles, hidden hardware state and
+automatic retirement projection stay with their separate contracts.
+
 ## Final artifact interfaces
 
 The C++ and Verilog representations differ, but element order, field identity,

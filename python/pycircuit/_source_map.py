@@ -13,7 +13,13 @@ from ._publication import _PublicationError
 from ._publication_fs import _PublicationFileSystem
 
 
-def _validate_emitted_bundle(path: Path, owner: Mapping[str, object]) -> None:
+def _validate_emitted_bundle(
+    path: Path,
+    owner: Mapping[str, object],
+    *,
+    emitter: Path | None = None,
+    timeout: int | None = None,
+) -> None:
     snapshot = _read_generated_bundle(path, owner, _PublicationFileSystem())
     receipt = json.loads(snapshot.receipt)
     contents = dict(snapshot.files)
@@ -49,9 +55,11 @@ def _validate_emitted_bundle(path: Path, owner: Mapping[str, object]) -> None:
         if value["generated_files"] != expected:
             raise _PublicationError("source map file membership does not match")
         # MLIR is the authority for canonical Occurrence/Location attributes.
+        emitter = emitter or native_helper("emit")
         completed = subprocess.run(
-            [str(native_helper("emit")), "--verify-source-map", str(path / name)],
+            [str(emitter), "--verify-source-map", str(path / name)],
             capture_output=True,
+            timeout=timeout,
             text=True,
             check=False,
         )

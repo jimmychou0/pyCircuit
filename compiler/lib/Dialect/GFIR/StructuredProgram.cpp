@@ -70,7 +70,7 @@ SmallVector<StringAttr> symbolComponents(SymbolRefAttr symbol) {
 
 LogicalResult verifyRoot(RootOp root) {
   if (failed(verifyAttributes(root, {"callee", "kind", "domains", "execution_policy",
-                                     "system_samples"})))
+                                     "system_samples", "functional_step"})))
     return failure();
   if (root.getKind() == "system" && !detail::hasGeneratedDomain(root))
     return root.emitOpError("System requires the generated default domain");
@@ -89,6 +89,92 @@ LogicalResult verifyRoot(RootOp root) {
       return root.emitOpError("execution policy requires reset = strict or if_one");
   }
   return success();
+}
+
+FailureOr<StructuredAtomicStep> analyzeAtomicStep(
+    RootOp root, const StructuredDefinition &definition, ac::HardwareAnalysis &hardware) {
+  auto declaration = root.getFunctionalStepAttr();
+  auto states = declaration.getAs<ArrayAttr>("state");
+  auto tables = declaration.getAs<ArrayAttr>("tables");
+  bool hasStop = bool(declaration.get("stop"));
+  if (!states || !tables || declaration.size() != 2u + unsigned(hasStop))
+    return root.emitOpError("functional_step requires state and tables arrays and an optional stop");
+  if (root.getKind() != "module" || definition.clocked || !definition.clockedCalls.empty() ||
+      definition.explicitDomains || definition.hasChecks() ||
+      !definition.inputAvailability.empty() || !definition.outputAvailability.empty())
+    return root.emitOpError("functional_step requires a pure combinational module without checks or availability");
+
+  StructuredAtomicStep plan;
+  auto module = definition.module;
+  auto signature = module.getFunctionType();
+  auto bitsWidth = [&](Type type) -> std::optional<unsigned> {
+    if (!isa<ac::BitsType>(type))
+      return std::nullopt;
+    auto width = hardware.getPackedWidth(type, {}, module);
+    if (failed(width) || !*width || *width > 64)
+      return std::nullopt;
+    return unsigned(*width);
+  };
+  for (Type type : signature.getInputs()) {
+    uint64_t rows = 0;
+    if (auto table = dyn_cast<ac::TableType>(type)) {
+      if (table.getShape().size() != 1)
+        return root.emitOpError("functional_step table inputs must have rank one");
+      auto size = hardware.getTableSize(table, {}, module);
+      if (failed(size) || !*size)
+        return root.emitOpError("functional_step table inputs require a positive row count");
+      rows = *size;
+      type = table.getElementType();
+    }
+    auto width = bitsWidth(type);
+    if (!width)
+      return root.emitOpError("functional_step inputs require Bits of width 1 to 64 per element");
+    plan.inputs.push_back({*width, rows});
+  }
+  for (Type type : signature.getResults()) {
+    auto width = bitsWidth(type);
+    if (!width)
+      return root.emitOpError("functional_step outputs require scalar Bits of width 1 to 64");
+    plan.outputWidths.push_back(*width);
+  }
+  auto ordinal = [](DictionaryAttr record, StringRef key, unsigned count) -> std::optional<unsigned> {
+    auto value = record ? record.getAs<IntegerAttr>(key) : IntegerAttr();
+    if (!value || !value.getType().isSignlessInteger(64) || value.getInt() < 0 ||
+        uint64_t(value.getInt()) >= count)
+      return std::nullopt;
+    return unsigned(value.getInt());
+  };
+  llvm::BitVector written(signature.getNumInputs());
+  for (Attribute raw : states) {
+    auto row = dyn_cast<DictionaryAttr>(raw);
+    auto input = ordinal(row, "input", signature.getNumInputs());
+    auto next = ordinal(row, "next", signature.getNumResults());
+    if (!input || !next || row.size() != 2 || plan.inputs[*input].rows ||
+        plan.inputs[*input].width != plan.outputWidths[*next] || written.test(*input))
+      return root.emitOpError("functional_step state needs a unique scalar input and a same-width next result");
+    written.set(*input);
+    plan.states.push_back({*input, *next});
+  }
+  for (Attribute raw : tables) {
+    auto row = dyn_cast<DictionaryAttr>(raw);
+    auto input = ordinal(row, "input", signature.getNumInputs());
+    auto enable = ordinal(row, "enable", signature.getNumResults());
+    auto index = ordinal(row, "index", signature.getNumResults());
+    auto value = ordinal(row, "value", signature.getNumResults());
+    if (!input || !enable || !index || !value || row.size() != 4 ||
+        !plan.inputs[*input].rows || written.test(*input) || plan.outputWidths[*enable] != 1 ||
+        plan.outputWidths[*value] != plan.inputs[*input].width)
+      return root.emitOpError("functional_step table write needs a unique table input, Bits1 enable, "
+                              "scalar index and element-width value results");
+    written.set(*input);
+    plan.tables.push_back({*input, *enable, *index, *value});
+  }
+  if (hasStop) {
+    plan.stop = ordinal(declaration, "stop", signature.getNumResults());
+    if (!plan.stop || plan.outputWidths[*plan.stop] != 1)
+      return root.emitOpError("functional_step stop must select a Bits1 result");
+  }
+  return plan;
 }
 
 /// Topological ordering over an explicit dependency graph. Include unused
@@ -1391,6 +1477,12 @@ FailureOr<StructuredProgram> Analyzer::run() {
     }
   } while (inputDemandsChanged);
   result.rootIndex = done.lookup(top);
+  if (result.root.getFunctionalStepAttr()) {
+    auto plan = analyzeAtomicStep(result.root, result.definitions[result.rootIndex], hardware);
+    if (failed(plan))
+      return failure();
+    result.atomicStep.emplace(std::move(*plan));
+  }
   for (auto [index, definition] : llvm::enumerate(result.definitions)) {
     if (!definition.clocked)
       continue;

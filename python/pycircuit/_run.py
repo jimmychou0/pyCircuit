@@ -43,6 +43,23 @@ def _invoke(
         raise _DriverError(f"command failed ({result.returncode}): {' '.join(command)}")
 
 
+def _run_toolchain(toolchain: str | None) -> tuple[Path, Path]:
+    prefix = toolchain or os.environ.get("PYC_TOOLCHAIN_ROOT")
+    installed = (
+        Path(prefix).resolve()
+        if prefix
+        else (_installed_prefix_root() or bundled_toolchain_root())
+    )
+    if installed is None:
+        raise _DriverError(
+            "an installed toolchain is required; pass --toolchain or set PYC_TOOLCHAIN_ROOT"
+        )
+    package = installed / "share/pycircuit/cmake"
+    if not (package / "pycircuitConfig.cmake").is_file():
+        raise _DriverError(f"toolchain has no Runtime CMake package: {package}")
+    return installed, package
+
+
 def run_command(
     *,
     source: str,
@@ -57,7 +74,35 @@ def run_command(
     inputs: str | None = None,
     consumer_start: int = 0,
     memory: str | None = None,
+    input_stage: str | None = None,
 ) -> None:
+    if input_stage == "gfir":
+        if (
+            execution != "functional"
+            or target != "cpp"
+            or inputs is None
+            or workers != 1
+            or timeout <= 0
+            or any(value is not None for value in (model, memory, cycles))
+            or consumer_start
+        ):
+            raise _DriverError(
+                "GFIR run requires --execution functional --inputs, the C++ target, "
+                "one worker and an input-owned step bound"
+            )
+        from ._functional_run import run_atomic_step
+
+        installed, package = _run_toolchain(toolchain)
+        source_file = Path(source).absolute()
+        build = (
+            Path(build_dir).absolute()
+            if build_dir is not None
+            else Path.cwd() / ".pycircuit_out/run" / source_file.name / "functional"
+        )
+        run_atomic_step(
+            source_file, Path(inputs).absolute(), build, installed, package, timeout
+        )
+        return
     if execution not in (None, "functional", "timing"):
         raise _DriverError("execution must be functional or timing")
     if memory is not None and (
@@ -104,19 +149,7 @@ def run_command(
         raise _DriverError(
             "run expects an independent example directory with CMakeLists.txt"
         )
-    prefix = toolchain or os.environ.get("PYC_TOOLCHAIN_ROOT")
-    installed = (
-        Path(prefix).resolve()
-        if prefix
-        else (_installed_prefix_root() or bundled_toolchain_root())
-    )
-    if installed is None:
-        raise _DriverError(
-            "an installed toolchain is required; pass --toolchain or set PYC_TOOLCHAIN_ROOT"
-        )
-    package = installed / "share/pycircuit/cmake"
-    if not (package / "pycircuitConfig.cmake").is_file():
-        raise _DriverError(f"toolchain has no Runtime CMake package: {package}")
+    installed, package = _run_toolchain(toolchain)
     default_run = Path.cwd() / ".pycircuit_out/run" / directory.name
     if execution:
         default_run = default_run / execution / (model or "system")

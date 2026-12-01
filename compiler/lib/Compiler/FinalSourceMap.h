@@ -6,6 +6,10 @@
 
 #include <string>
 
+namespace acir::gfir {
+struct StructuredProgram;
+}
+
 namespace acir::compiler {
 
 // Native files emitted for one final SourceOwner. Empty generatedFiles is
@@ -28,6 +32,13 @@ mlir::FailureOr<llvm::SmallVector<FinalSourceMap>>
 emitFinalSourceMaps(mlir::ModuleOp package,
                     llvm::ArrayRef<FinalSourceMembership> membership,
                     ac::detail::EmitError emitError);
+
+// The structured emitter owns files by GFIR module SourceOwner. Use the
+// verified definitions and their retained operation occurrences directly.
+mlir::FailureOr<llvm::SmallVector<FinalSourceMap>>
+emitStructuredSourceMaps(const gfir::StructuredProgram &program,
+                         llvm::ArrayRef<FinalSourceMembership> membership,
+                         ac::detail::EmitError emitError);
 
 // Validate a saved map's exact native schema and canonical MLIR payloads.
 // Historical source authenticity and external file ownership are out of scope.

@@ -9,6 +9,7 @@
 #include "pycircuit/Dialect/ACIR/HWIRPackageValidation.h"
 #include "pycircuit/Dialect/ACIR/HardwareAnalysis.h"
 #include "pycircuit/Dialect/ACIR/SourceUnitValidation.h"
+#include "pycircuit/Dialect/GFIR/StructuredProgram.h"
 #include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/Support/JSON.h"
@@ -109,7 +110,7 @@ bool safeRelativePath(StringRef path) {
 }
 
 FailureOr<SmallVector<OriginRow>>
-collectOrigins(ArrayRef<Operation *> definitions,
+collectOrigins(ArrayRef<Operation *> definitions, bool remapFinalBoundary,
                ac::detail::EmitError emitError) {
   SmallVector<OriginRow> rows;
   LogicalResult result = success();
@@ -127,7 +128,7 @@ collectOrigins(ArrayRef<Operation *> definitions,
       // through the retained logical selection when publishing source maps.
       auto occurrence = dyn_cast<DictionaryAttr>(rawOccurrence);
       auto package = definition->getParentOfType<mlir::ModuleOp>();
-      if (occurrence && package) {
+      if (remapFinalBoundary && occurrence && package) {
         auto site = occurrence.getAs<DictionaryAttr>("site");
         auto symbol = site ? site.getAs<FlatSymbolRefAttr>("definition") : FlatSymbolRefAttr();
         if (symbol && symbol.getValue() == ac::detail::entryBoundarySymbol) {
@@ -336,25 +337,12 @@ LogicalResult validateMapText(StringRef text, MLIRContext &context,
   return success();
 }
 
-} // namespace
-
-LogicalResult validateFinalSourceMapText(StringRef text, MLIRContext &context,
-                                         ac::detail::EmitError emitError,
-                                         std::string *canonicalPath) {
-  return validateMapText(text, context, emitError, canonicalPath);
-}
-
 FailureOr<SmallVector<FinalSourceMap>>
-emitFinalSourceMaps(ModuleOp package,
-                    ArrayRef<FinalSourceMembership> membership,
-                    ac::detail::EmitError emitError) {
-  if (!package || failed(ac::verifyHardwarePackage(package)))
-    return emitError() << "final source maps require verified hardware IR";
-  auto units = ac::collectFinalSourceUnits(package, emitError);
-  if (failed(units))
-    return failure();
+emitUnitMaps(ArrayRef<ac::FinalSourceUnitView> units,
+             ArrayRef<FinalSourceMembership> membership, bool remapFinalBoundary,
+             ac::detail::EmitError emitError) {
   llvm::DenseMap<Attribute, unsigned> unitIndices;
-  for (auto [index, unit] : llvm::enumerate(*units))
+  for (auto [index, unit] : llvm::enumerate(units))
     unitIndices.try_emplace(unit.owner, index);
 
   llvm::DenseMap<Attribute, SmallVector<std::string>> filesByOwner;
@@ -375,14 +363,14 @@ emitFinalSourceMaps(ModuleOp package,
       return emitError() << "native source membership repeats a generated file";
     filesByOwner[group.sourceOwner] = std::move(files);
   }
-  if (filesByOwner.size() != units->size())
-    return emitError() << "native source membership omits a final SourceOwner";
+  if (filesByOwner.size() != units.size())
+    return emitError() << "native source membership omits a SourceOwner";
 
   SmallVector<FinalSourceMap> maps;
   std::set<std::string> paths;
-  for (const ac::FinalSourceUnitView &unit : *units) {
+  for (const ac::FinalSourceUnitView &unit : units) {
     DictionaryAttr owner = unit.owner;
-    auto origins = collectOrigins(unit.declarations, emitError);
+    auto origins = collectOrigins(unit.declarations, remapFinalBoundary, emitError);
     auto path = sourceMapPath(owner, emitError);
     if (failed(origins) || failed(path))
       return failure();
@@ -396,6 +384,46 @@ emitFinalSourceMaps(ModuleOp package,
         {owner, std::move(*path), std::move(*text), std::move(files)});
   }
   return maps;
+}
+
+} // namespace
+
+LogicalResult validateFinalSourceMapText(StringRef text, MLIRContext &context,
+                                         ac::detail::EmitError emitError,
+                                         std::string *canonicalPath) {
+  return validateMapText(text, context, emitError, canonicalPath);
+}
+
+FailureOr<SmallVector<FinalSourceMap>>
+emitFinalSourceMaps(ModuleOp package,
+                    ArrayRef<FinalSourceMembership> membership,
+                    ac::detail::EmitError emitError) {
+  if (!package || failed(ac::verifyHardwarePackage(package)))
+    return emitError() << "final source maps require verified hardware IR";
+  auto units = ac::collectFinalSourceUnits(package, emitError);
+  if (failed(units))
+    return failure();
+  return emitUnitMaps(*units, membership, /*remapFinalBoundary=*/true, emitError);
+}
+
+FailureOr<SmallVector<FinalSourceMap>>
+emitStructuredSourceMaps(const gfir::StructuredProgram &program,
+                         ArrayRef<FinalSourceMembership> membership,
+                         ac::detail::EmitError emitError) {
+  SmallVector<ac::FinalSourceUnitView> units;
+  llvm::DenseMap<Attribute, unsigned> owners;
+  for (const auto &definition : program.definitions) {
+    auto module = definition.module;
+    auto owner = module.getSourceOwner();
+    auto [it, inserted] = owners.try_emplace(owner, units.size());
+    if (inserted)
+      units.push_back({owner, {}});
+    units[it->second].declarations.push_back(module);
+  }
+  llvm::sort(units, [](const auto &left, const auto &right) {
+    return ac::detail::compareClosedSourceStructure(left.owner, right.owner) < 0;
+  });
+  return emitUnitMaps(units, membership, /*remapFinalBoundary=*/false, emitError);
 }
 
 } // namespace acir::compiler

@@ -180,7 +180,8 @@ def GFIR_RootOp : GFIR_Op<"root"> {
   let summary = "Select a closed structured GFIR entry definition";
   let arguments = (ins FlatSymbolRefAttr:$callee, StrAttr:$kind,
       OptionalAttr<DictionaryAttr>:$execution_policy,
-      OptionalAttr<DictionaryAttr>:$system_samples);
+      OptionalAttr<DictionaryAttr>:$system_samples,
+      OptionalAttr<DictionaryAttr>:$functional_step);
   let hasCustomAssemblyFormat = 1;
   let hasVerifier = 1;
 }

@@ -104,6 +104,8 @@ def _cmd_run(args: argparse.Namespace) -> int:
     import subprocess
 
     from ._driver import _DriverError
+    from ._publication import _PublicationError
+    from ._publication_fs import _PublicationFileSystemError
     from ._run import run_command
 
     try:
@@ -120,9 +122,12 @@ def _cmd_run(args: argparse.Namespace) -> int:
             inputs=args.inputs,
             consumer_start=args.consumer_start,
             memory=args.memory,
+            input_stage=args.input_stage,
         )
     except (
         _DriverError,
+        _PublicationError,
+        _PublicationFileSystemError,
         OSError,
         ValueError,
         KeyError,
@@ -301,13 +306,14 @@ def main(argv: list[str] | None = None) -> int:
         "run", help="Build and simulate a closed source system.", allow_abbrev=False
     )
     run.add_argument("--execution", choices=("functional", "timing"))
+    run.add_argument("--input-stage", choices=("gfir",), help="Run a closed GFIR file")
     run.add_argument("--model", help="Declared model entry for a typed request stream")
     run.add_argument(
         "--memory",
         help="Explicit clocked word-memory adapter JSON (fixed-point profile)",
     )
     run.add_argument(
-        "--inputs", help="JSON active/request records, packed through ports.json"
+        "--inputs", help="JSON input stream for the selected execution contract"
     )
     run.add_argument(
         "--consumer-start",
@@ -315,7 +321,7 @@ def main(argv: list[str] | None = None) -> int:
         default=0,
         help="First timing cycle with an accepting result consumer",
     )
-    run.add_argument("source", help="Independent example directory")
+    run.add_argument("source", help="Independent example directory or closed GFIR file")
     run.add_argument("--target", choices=("cpp", "verilog"), default="cpp")
     run.add_argument("--build-dir")
     run.add_argument("--toolchain", help="Installed pyCircuit prefix")
