@@ -83,7 +83,17 @@ public:
       return;
     }
 
-    Batch batch{frame, items, active};
+    const auto published = Clock::now();
+    const auto interval = published - previousDispatch_;
+    previousDispatch_ = published;
+    // Back-to-back calibration misses the quiet part of a sampled run.
+    // Keep recently active workers warm across a short measured interval,
+    // then let them park normally during a longer pause.
+    constexpr auto warmLimit = std::chrono::microseconds(32);
+    const auto warm = interval < warmLimit
+                          ? std::min(2 * interval, Clock::duration(warmLimit))
+                          : Clock::duration::zero();
+    Batch batch{frame, items, active, warm};
     batch_ = &batch;
     publish(active - 1);
     runLane(batch, 0);
@@ -252,6 +262,7 @@ private:
     const Frame &frame;
     std::span<const WorkItem> items;
     std::size_t stride;
+    Clock::duration warm;
     std::mutex errorMutex{};
     std::size_t firstError = std::numeric_limits<std::size_t>::max();
     std::exception_ptr failure{};
@@ -282,7 +293,10 @@ private:
     std::atomic<unsigned> value{0};
   };
 
-  static void waitForToggle(Signal &signal, unsigned bit, unsigned previous) noexcept {
+  static void waitForToggle(Signal &signal, unsigned bit, unsigned previous,
+                            Clock::duration warm = {}) noexcept {
+    const auto deadline = warm == Clock::duration::zero() ? Clock::time_point{} :
+                                                           Clock::now() + warm;
     for (;;) {
       unsigned seen;
       for (unsigned spin = 0; spin < 2048; ++spin) {
@@ -295,6 +309,8 @@ private:
         asm volatile("yield");
 #endif
       }
+      if (warm != Clock::duration::zero() && Clock::now() < deadline)
+        continue;
       if (!(seen & parkedBit) &&
           !signal.value.compare_exchange_strong(seen, seen | parkedBit,
                                                 std::memory_order_acquire))
@@ -321,11 +337,13 @@ private:
   void workerLoop(std::size_t index) noexcept {
     const std::size_t lane = index - 1;
     const unsigned bit = 1u << (lane % groupWidth);
+    Clock::duration warm{};
     for (unsigned previous = 0;; previous ^= bit) {
-      waitForToggle(groups_[lane / groupWidth], bit, previous);
+      waitForToggle(groups_[lane / groupWidth], bit, previous, warm);
       if (stop_)
         return;
       runLane(*batch_, index);
+      warm = batch_->warm;
       toggle(completed_[lane], 1);
     }
   }
@@ -342,6 +360,7 @@ private:
   std::unique_ptr<Signal[]> groups_, completed_;
   std::mutex runMutex_;
   Batch *batch_ = nullptr;
+  Clock::time_point previousDispatch_{};
   bool stop_ = false;
   std::mutex calibrationMutex_;
   std::map<std::size_t, double> dispatchNs_;

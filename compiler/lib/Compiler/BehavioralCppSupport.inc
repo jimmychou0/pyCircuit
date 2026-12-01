@@ -210,6 +210,19 @@ class Fifo {
   using Kernel = gfsim::fifo_kernel<T, Depth, Policy, Latency>;
 
 public:
+  std::uint64_t windowLimit(std::uint64_t requested) const noexcept {
+    return Kernel::windowLimit(current_, pending_, requested);
+  }
+
+  auto consumerWindow(std::uint64_t cycles) const {
+    return Kernel::consumerWindow(current_, pending_, cycles);
+  }
+
+  template <class Recipient>
+  bool visitConsumerWindow(std::uint64_t cycles, Recipient &&recipient) const {
+    return Kernel::visitConsumerWindow(current_, pending_, cycles, recipient);
+  }
+
   Level ready(const Level &recipient) const noexcept {
     return Kernel::readReady(current_, recipient);
   }

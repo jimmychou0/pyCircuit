@@ -1,5 +1,220 @@
 // SPDX-License-Identifier: BSD-3-Clause
 
+bool BehavioralEmitter::planFifoWindow(
+    const gfir::StructuredDefinition &definition,
+    SmallVectorImpl<WindowPartition> &partitions) const {
+  auto root = program.root;
+  if (root.getKind() != "module" || !definition.clocked ||
+      definition.explicitDomains || definition.hasChecks() ||
+      !definition.clockedCalls.empty() || !definition.childStates.empty() ||
+      !definition.incomingStates.empty() ||
+      !definition.inputAvailability.empty() || !definition.outputAvailability.empty())
+    return false;
+  const auto &plan = *definition.clocked;
+  if (plan.fifos.empty() || !plan.variables.empty() || !plan.rules.empty() ||
+      !plan.memories.empty())
+    return false;
+
+  // Only resource edges may connect independently evaluated pure instances.
+  // Calls within a pure callee remain within that callee's partition.
+  SmallVector<Operation *> producers(plan.fifos.size(), nullptr);
+  SmallVector<Operation *> consumers(plan.fifos.size(), nullptr);
+  llvm::DenseMap<Operation *, unsigned> actorPartitions;
+  for (auto [wireIndex, wire] : llvm::enumerate(definition.wires)) {
+    if (wire.call) {
+      Operation *receiver = wire.call->receiver;
+      const auto &callee = program.definitions[wire.call->definition];
+      if (isClocked(callee) || callee.hasChecks() || !callee.inputAvailability.empty() ||
+          !callee.outputAvailability.empty())
+        return false;
+      auto [partition, inserted] = actorPartitions.try_emplace(receiver, partitions.size());
+      if (inserted)
+        partitions.emplace_back();
+      partitions[partition->second].results.push_back(wireIndex);
+      const auto inputs = wireClosure(definition, wire.dependencies);
+      for (unsigned index : inputs.set_bits()) {
+        const auto &input = definition.wires[index];
+        if (input.call)
+          return false;
+        if (input.fifoQuery) {
+          auto [fifo, query] = *input.fifoQuery;
+          auto *&reader = query == gfir::StructuredFifoQuery::Ready
+                              ? producers[fifo]
+                              : consumers[fifo];
+          if (reader && reader != receiver)
+            return false;
+          reader = receiver;
+        }
+      }
+    }
+  }
+
+  auto hasSingleOwner = [&](gfir::CallOp endpoint, Operation *reader) {
+    SmallVector<unsigned> inputs;
+    for (Value value : endpoint.getInputs())
+      inputs.append(definition.valueWires.find(value)->second);
+    const auto closure = wireClosure(definition, inputs, [&](unsigned index, unsigned) {
+      return definition.wires[index].call.has_value();
+    });
+    Operation *owner = nullptr;
+    for (unsigned index : closure.set_bits()) {
+      const auto &wire = definition.wires[index];
+      // An endpoint can see a FIFO view through its partition only.
+      if (wire.fifoQuery)
+        return false;
+      if (const auto &call = wire.call) {
+        Operation *receiver = call->receiver;
+        if (owner && owner != receiver)
+          return false;
+        owner = receiver;
+      }
+    }
+    return !reader || reader == owner;
+  };
+  for (const auto &[index, fifo] : llvm::enumerate(plan.fifos)) {
+    if (fifo.downstreamPop || !fifo.rawInput || !fifo.rawOutput ||
+        !hasSingleOwner(fifo.rawInput, producers[index]) ||
+        !hasSingleOwner(fifo.rawOutput, consumers[index]))
+      return false;
+    if (auto *reader = consumers[index])
+      partitions[actorPartitions.find(reader)->second].consumers.push_back(index);
+  }
+  return true;
+}
+
+LogicalResult BehavioralEmitter::declareFifoReplay(
+    raw_ostream &out, const gfir::StructuredDefinition &definition) {
+  auto module = definition.module;
+  auto field = [&](StringRef name, Type type) -> LogicalResult {
+    auto port = legalizeIdentifier(name, [&] { return module.emitOpError(); });
+    if (failed(port))
+      return failure();
+    auto wire = typedWire(type, module);
+    if (failed(wire))
+      return failure();
+    out << "    " << *wire << ' ' << *port << ";\n";
+    return success();
+  };
+  out << "  struct WindowInputs {\n";
+  for (auto [name, type] :
+       llvm::zip(module.getInputNames(), module.getFunctionType().getInputs()))
+    if (failed(field(cast<StringAttr>(name).getValue(), type)))
+      return failure();
+  for (StringRef name : {"pyc_clk", "pyc_rst"}) {
+    auto port = legalizeIdentifier(name, [&] { return module.emitOpError(); });
+    if (failed(port))
+      return failure();
+    out << "    pyc_behavior::Level " << *port << ";\n";
+  }
+  out << "  };\n  using WindowLoader = void (*)(WindowInputs &, const void *, std::size_t);\n"
+         "  std::size_t pyc_plan_window(std::size_t, const void *, WindowLoader, gfsim::WorkExecutor &);\n"
+         "  void pyc_use_window(std::size_t cycle) noexcept { pyc_active_window = &pyc_window_rows[cycle]; }\n"
+         "  void pyc_clear_window() noexcept { pyc_active_window = nullptr; }\n"
+         "private:\n  struct WindowSample {\n";
+  for (const auto &partition : fifoWindowPartitions)
+    for (unsigned index : partition.results) {
+      const auto type = graphType(definition.wires[index], tableWireTypes);
+      out << "    " << type << ' ' << wireName(index) << " = "
+          << type << "::unknown();\n";
+    }
+  out << "  };\n  std::vector<WindowInputs> pyc_window_inputs;\n"
+         "  std::vector<WindowSample> pyc_window_rows;\n"
+         "  const WindowSample *pyc_active_window = nullptr;\n";
+  for (unsigned lane = 0; lane < fifoWindowPartitions.size(); ++lane)
+    out << "  void pyc_preview_" << lane
+        << "(std::span<const WindowInputs>, std::span<WindowSample>) const;\n";
+  out << "public:\n";
+  return success();
+}
+
+LogicalResult BehavioralEmitter::emitFifoReplay(raw_ostream &out, unsigned index) {
+  const auto &definition = program.definitions[index];
+  auto module = definition.module;
+  const auto &fifos = definition.clocked->fifos;
+  const auto name = moduleName(index);
+  for (auto [lane, partition] : llvm::enumerate(fifoWindowPartitions)) {
+    out << "void " << name << "::pyc_preview_" << lane
+        << "(std::span<const WindowInputs> inputs, std::span<WindowSample> rows) const {\n";
+    llvm::DenseMap<unsigned, std::string> reads;
+    SmallVector<unsigned> needed(partition.results);
+    SmallVector<std::pair<std::string, std::string>> advances;
+    for (unsigned fifoIndex : partition.consumers) {
+      const auto &fifo = fifos[fifoIndex];
+      auto member = instanceName(fifo.instance);
+      if (failed(member))
+        return failure();
+      const auto cursor = "cursor_" + std::to_string(fifoIndex);
+      out << "  auto " << cursor << " = " << *member << ".consumerWindow(rows.size());\n";
+      auto rawOutput = fifo.rawOutput;
+      auto take = rawOutput.getInputs().front();
+      needed.append(definition.valueWires.find(take)->second);
+      auto value = graphWire(take, definition, rawOutput);
+      if (failed(value))
+        return failure();
+      advances.emplace_back(cursor, std::move(*value));
+      for (auto [wireIndex, wire] : llvm::enumerate(definition.wires)) {
+        if (!wire.fifoQuery || wire.fifoQuery->first != fifoIndex)
+          continue;
+        if (wire.fifoQuery->second == gfir::StructuredFifoQuery::Data)
+          reads.try_emplace(wireIndex, graphLeaf(wire, cursor + "->data()"));
+        if (wire.fifoQuery->second == gfir::StructuredFifoQuery::Valid)
+          reads.try_emplace(wireIndex, cursor + "->valid().packed()");
+      }
+    }
+    out << "  for (std::size_t cycle = 0; cycle < rows.size(); ++cycle) {\n";
+    const auto neededWires = wireClosure(definition, needed);
+    for (unsigned wireIndex : neededWires.set_bits()) {
+      const auto &wire = definition.wires[wireIndex];
+      auto argument = dyn_cast<BlockArgument>(wire.endpoint.value);
+      if (!argument)
+        continue;
+      auto raw = cast<StringAttr>(module.getInputNames()[argument.getArgNumber()]);
+      auto port = legalizeIdentifier(raw.getValue(), [&] { return module.emitOpError(); });
+      if (failed(port))
+        return failure();
+      out << "    const auto " << (isa<ac::TableType>(wire.type) ? "&" : "")
+          << wireName(wireIndex) << " = "
+          << graphLeaf(wire, "inputs[cycle]." + *port) << ";\n";
+    }
+    if (failed(emitWires(out, definition, needed, {}, false, nullptr, false,
+                         std::nullopt, &reads)))
+      return failure();
+    for (unsigned wireIndex : partition.results)
+      out << "    rows[cycle]." << wireName(wireIndex) << " = " << wireName(wireIndex) << ";\n";
+    for (const auto &[cursor, take] : advances)
+      out << "    " << cursor << "->advance(" << take << ");\n";
+    out << "  }\n}\n";
+  }
+  out << "std::size_t " << name
+      << "::pyc_plan_window(std::size_t requested, const void *source, WindowLoader load,"
+         " gfsim::WorkExecutor &executor) {\n"
+         "  pyc_clear_window();\n"
+         "  const auto count = fifoWindowLimit(requested);\n"
+         "  if (!count) return 0;\n"
+         "  try {\n"
+         "    pyc_window_inputs.resize(count);\n"
+         "    pyc_window_rows.resize(count);\n"
+         "    for (std::size_t i = 0; i < count; ++i) load(pyc_window_inputs[i], source, i);\n"
+         "    const auto *body = this;\n"
+         "    struct Tasks { const " << name << " *body; std::span<const WindowInputs> inputs;"
+         " std::span<WindowSample> rows; };\n"
+         "    Tasks context{body, pyc_window_inputs, pyc_window_rows};\n"
+         "    const std::array<gfsim::WorkItem, " << fifoWindowPartitions.size() << "> tasks{{\n";
+  for (unsigned lane = 0; lane < fifoWindowPartitions.size(); ++lane)
+    out << "      {&context, +[](void *opaque) {\n"
+           "        const auto &item = *static_cast<const Tasks *>(opaque);\n"
+           "        item.body->pyc_preview_" << lane << "(item.inputs, item.rows);\n"
+           "      }},\n";
+  out << "    }};\n"
+         "    executor.run(tasks);\n"
+         "    return count;\n"
+         "  } catch (...) {\n"
+         "    // Replay through Work so speculative failures cannot choose the first error.\n"
+         "    return 0;\n"
+         "  }\n}\n";
+  return success();
+}
+
 FailureOr<FinalCppSourceGroup *> BehavioralEmitter::getGroup(gfir::ModuleOp module) {
   auto owner = module.getSourceOwner();
   auto diagnostic = [&] { return module.emitOpError(); };
@@ -191,6 +406,19 @@ LogicalResult BehavioralEmitter::emitRoot(FinalCppSourceGroup &group, bool inlin
   header << "  }\n"
          << "  bool HasWork() const noexcept override { return true; }\n"
          << "  " << (inlineWork ? "inline " : "") << "void Work() override;\n";
+  if (fifoWindowQueries)
+    header << "  std::uint64_t pyc_fifo_window_limit(std::uint64_t limit) const noexcept {\n"
+           << "    return pyc_body.fifoWindowLimit(limit);\n  }\n";
+  if (hasFifoReplay(definition))
+    header << "private:\n  friend class ::pyc_dut;\n"
+           << "  using pyc_window_inputs_type = " << moduleName(program.rootIndex)
+           << "::WindowInputs;\n"
+           << "  std::size_t pyc_plan_window(std::size_t count, const void *source, void (*load)"
+              "(pyc_window_inputs_type &, const void *, std::size_t), gfsim::WorkExecutor &executor) {\n"
+              "    return pyc_body.pyc_plan_window(count, source, load, executor);\n  }\n"
+              "  void pyc_use_window(std::size_t cycle) noexcept { pyc_body.pyc_use_window(cycle); }\n"
+              "  void pyc_clear_window() noexcept { pyc_body.pyc_clear_window(); }\n"
+              "public:\n";
   if (definition.hasChecks())
     header << "  bool pyc_validate_checks(gfsim::SimFailureInfo &failure) const noexcept;\n";
   else
@@ -411,6 +639,8 @@ LogicalResult BehavioralEmitter::emitRoot(FinalCppSourceGroup &group, bool inlin
       if (inlineXfer)
         target << "inline ";
       target << "void " << scopedName << "::" << hook << "() noexcept {\n"
+             << (hasFifoReplay(definition) && StringRef(hook) != "Xfer"
+                     ? "  pyc_clear_window();\n" : "")
              << "  pyc_body." << action << "();\n";
       if (system)
         target << "  pyc_system_clock." << action << "();\n";
@@ -440,7 +670,9 @@ LogicalResult BehavioralEmitter::emitRoot(FinalCppSourceGroup &group, bool inlin
     addCppSystemDriver(parts, clock, reset, program.samples, resetIfOne);
   }
   appendCppDutHeader(parts, inputs, outputs, configure,
-                     /*hasChecks=*/definition.hasChecks(), observes);
+                     /*hasChecks=*/definition.hasChecks(), observes,
+                     hasFifoReplay(definition) ? StringRef(clock) : StringRef{},
+                     hasFifoReplay(definition) ? StringRef(reset) : StringRef{});
   llvm::raw_string_ostream map(parts.portMap);
   map << llvm::json::Value(llvm::json::Object{
       {"schema_version", 1}, {"target", "cpp"}, {"inputs", std::move(inputRows)},

@@ -384,12 +384,14 @@ struct PreparationWork {
   unsigned edge = 0;
   unsigned edgeDomains = 0;
   bool localEdge = false;
+  unsigned memoMiss = 0;
 };
 
 struct PreparationBatch {
   SmallVector<unsigned> calls;
   unsigned coordinatorWords = 0;
   uint64_t edgeDomains = 0;
+  unsigned memoOwners = 0;
 };
 
 struct PreparationSchedule {
@@ -732,6 +734,19 @@ public:
   FailureOr<FinalCppSourceParts> emit();
 
 private:
+  struct WindowPartition {
+    SmallVector<unsigned> results;
+    SmallVector<unsigned> consumers;
+  };
+  bool fifoWindowQueries = false;
+  SmallVector<WindowPartition> fifoWindowPartitions;
+  bool hasFifoReplay(const gfir::StructuredDefinition &definition) const {
+    return definition.module == program.definitions[program.rootIndex].module &&
+           !fifoWindowPartitions.empty();
+  }
+  LogicalResult declareFifoReplay(raw_ostream &out,
+                                  const gfir::StructuredDefinition &definition);
+  LogicalResult emitFifoReplay(raw_ostream &out, unsigned index);
   FailureOr<std::string> bitExpression(Operation *op, unsigned width,
                                         ArrayRef<std::string> args);
   FailureOr<std::string> expression(const gfir::StructuredWire &wire,
@@ -744,7 +759,8 @@ private:
                           bool groupSelects = false,
                           SmallVectorImpl<CaptureGraphStep> *schedule = nullptr,
                           bool emitAvailability = true,
-                          std::optional<unsigned> preparingModule = std::nullopt);
+                          std::optional<unsigned> preparingModule = std::nullopt,
+                          const llvm::DenseMap<unsigned, std::string> *windowReads = nullptr);
   FailureOr<std::optional<unsigned>> internOutputGroup(
       unsigned definition, ArrayRef<unsigned> outputs, bool reuseKnownness);
   FailureOr<bool> emitOutputGroup(raw_ostream &out,
@@ -752,7 +768,8 @@ private:
                                   unsigned first, ArrayRef<unsigned> candidates,
                                   llvm::BitVector &emitted, StringRef instancePrefix,
                                   GroupKnownness *knownness,
-                                  SmallVectorImpl<CaptureGraphStep> *schedule);
+                                  SmallVectorImpl<CaptureGraphStep> *schedule,
+                                  bool useWindow = false);
   FailureOr<bool> emitKnownOutputGroup(raw_ostream &out,
                                       const gfir::StructuredDefinition &definition,
                                       const OutputGroup &group, ArrayRef<unsigned> roots,
@@ -800,6 +817,8 @@ private:
   FailureOr<std::string> ruleInputType(BlockArgument argument, gfir::RuleOp rule);
   void planEvaluationMemoization();
   LogicalResult declareModule(raw_ostream &out, unsigned index);
+  bool planFifoWindow(const gfir::StructuredDefinition &definition,
+                      SmallVectorImpl<WindowPartition> &partitions) const;
   LogicalResult emitOutput(raw_ostream &out, unsigned index, unsigned result);
   LogicalResult emitModule(raw_ostream &out, unsigned index, raw_ostream *header);
   LogicalResult emitRoot(FinalCppSourceGroup &group, bool inlineWork);
@@ -876,6 +895,8 @@ private:
                    StringRef instancePrefix);
   void planPrivatePreparation();
   PreparationWork estimatePreparationWork(unsigned module, const llvm::BitVector &needed);
+  unsigned estimateMemoPreview(const gfir::StructuredDefinition &definition,
+                               ArrayRef<unsigned> outputs) const;
   LogicalResult declareEdgeWork(raw_ostream &out, unsigned module);
   bool isMovablePreparationWire(const gfir::StructuredDefinition &definition,
                                 unsigned index) const;
@@ -913,6 +934,7 @@ private:
   SmallVector<llvm::BitVector> totalGetterWires;
   SmallVector<PreparationWork> preparationWork;
   llvm::BitVector queriesEdgeWork;
+  llvm::BitVector queriesMemoWork;
   SmallVector<SmallVector<PreparationBatch>> preparationBatches;
   llvm::BitVector configuresBatches;
   SmallVector<uint64_t> groupWorkRemaining;
@@ -1177,10 +1199,14 @@ LogicalResult BehavioralEmitter::declareModule(raw_ostream &out, unsigned index)
       out << "  bool pyc_dispatch_" << ordinal << " = false;\n";
       if (batch.edgeDomains)
         out << "  bool pyc_dispatch_edge_" << ordinal << " = false;\n";
+      if (batch.memoOwners)
+        out << "  bool pyc_dispatch_memo_" << ordinal << " = false;\n";
     }
   }
   if (queriesEdgeWork.test(index) && failed(declareEdgeWork(out, index)))
     return failure();
+  if (queriesMemoWork.test(index))
+    out << "  bool pyc_has_memo_work() const noexcept { return !pyc_memo_key; }\n";
   if (definition.hasChecks())
     out << "  void configure_checks(std::string instance);\n"
            "  bool validate_sampling(gfsim::SimFailureInfo &failure) const noexcept;\n"
@@ -1205,6 +1231,18 @@ LogicalResult BehavioralEmitter::declareModule(raw_ostream &out, unsigned index)
     out << "  " << moduleName(call.definition) << ' ' << *member << ";\n";
   }
   if (definition.clocked && failed(declareClocked(out, definition)))
+    return failure();
+  if (index == program.rootIndex && fifoWindowQueries) {
+    out << "  std::uint64_t fifoWindowLimit(std::uint64_t limit) const noexcept {\n";
+    for (const auto &fifo : definition.clocked->fifos) {
+      auto member = instanceName(fifo.instance);
+      if (failed(member))
+        return failure();
+      out << "    limit = " << *member << ".windowLimit(limit);\n";
+    }
+    out << "    return limit;\n  }\n";
+  }
+  if (hasFifoReplay(definition) && failed(declareFifoReplay(out, definition)))
     return failure();
   const auto &wide = wholeOutputs[index];
   auto module = definition.module;
@@ -1318,6 +1356,8 @@ LogicalResult BehavioralEmitter::emitOutput(raw_ostream &out, unsigned index,
 LogicalResult BehavioralEmitter::emitModule(raw_ostream &out, unsigned index,
                                             raw_ostream *header) {
   const auto &definition = program.definitions[index];
+  if (hasFifoReplay(definition) && failed(emitFifoReplay(out, index)))
+    return failure();
   if (isClocked(definition)) {
     auto &prepare = header ? *header : out;
     if (header)
@@ -1710,6 +1750,12 @@ FailureOr<FinalCppSourceParts> BehavioralEmitter::emit() {
   });
   auto root = program.root;
   bool system = root.getKind() == "system";
+  fifoWindowQueries = planFifoWindow(program.definitions[program.rootIndex],
+                                    fifoWindowPartitions);
+  if (!fifoWindowQueries)
+    fifoWindowPartitions.clear();
+  if (!fifoWindowPartitions.empty())
+    parts.supportHeader += "#include <span>\n#include <vector>\nclass pyc_dut;\n";
   if (usesModelSupport || system)
     parts.supportHeader += "#include <gfsim/sampled_clock.h>\n";
   if (usesModelSupport)

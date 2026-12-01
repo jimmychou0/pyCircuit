@@ -606,7 +606,9 @@ LogicalResult BehavioralEmitter::emitWires(
     raw_ostream &out, const gfir::StructuredDefinition &definition,
     ArrayRef<unsigned> outputs, StringRef instancePrefix, bool groupSelects,
     SmallVectorImpl<CaptureGraphStep> *schedule, bool emitAvailability,
-    std::optional<unsigned> preparingModule) {
+    std::optional<unsigned> preparingModule,
+    const llvm::DenseMap<unsigned, std::string> *windowReads) {
+  const bool useWindow = !windowReads && hasFifoReplay(definition);
   llvm::DenseMap<unsigned, unsigned> packedLookups;
   auto needed = wireClosure(definition, outputs, [&](unsigned index, unsigned input) {
     if (index >= definition.wires.size() || input >= definition.wires.size() ||
@@ -632,11 +634,28 @@ LogicalResult BehavioralEmitter::emitWires(
     if (isa<BlockArgument>(wire.endpoint.value))
       emitted.set(index);
   llvm::DenseMap<Operation *, SmallVector<unsigned>> callMembers;
+  SmallVector<unsigned> actorInputs;
   for (unsigned index : definition.order)
     if (index < definition.wires.size() && needed.test(index))
-      if (const auto &call = definition.wires[index].call)
+      if (const auto &call = definition.wires[index].call) {
         callMembers[call->receiver].push_back(index);
+        if (windowReads)
+          actorInputs.append(definition.wires[index].dependencies);
+      }
   ArrayRef<unsigned> order = definition.order;
+  SmallVector<unsigned> previewOrder;
+  if (windowReads) {
+    // The partition proof excludes dependencies on another actor result.
+    // Bring all closed argument expressions before the grouped actor call.
+    const auto inputs = wireClosure(definition, actorInputs);
+    for (unsigned index : order)
+      if (inputs.test(index))
+        previewOrder.push_back(index);
+    for (unsigned index : order)
+      if (!inputs.test(index))
+        previewOrder.push_back(index);
+    order = previewOrder;
+  }
   PreparationSchedule parallel;
   if (preparingModule) {
     preparationWork[*preparingModule] = estimatePreparationWork(*preparingModule, needed);
@@ -691,11 +710,21 @@ LogicalResult BehavioralEmitter::emitWires(
     const auto &wire = definition.wires[index];
     if (isa<BlockArgument>(wire.endpoint.value))
       continue;
+    if (windowReads) {
+      auto read = windowReads->find(index);
+      if (read != windowReads->end()) {
+        out << "    const auto " << (isa<ac::TableType>(wire.type) ? "&" : "")
+            << wireName(index) << " = " << read->second << ";\n";
+        emitted.set(index);
+        continue;
+      }
+    }
     auto candidates = wire.call ? ArrayRef<unsigned>(callMembers[wire.call->receiver])
                                 : ArrayRef<unsigned>{};
     auto grouped = emitOutputGroup(out, definition, index, candidates, emitted,
-                                   instancePrefix, callMembers.size() > 1 ? &knownness : nullptr,
-                                   schedule);
+                                   instancePrefix,
+                                   callMembers.size() > 1 || windowReads ? &knownness : nullptr,
+                                   schedule, useWindow);
     if (failed(grouped))
       return failure();
     if (*grouped)
@@ -715,7 +744,10 @@ LogicalResult BehavioralEmitter::emitWires(
          isa_and_nonnull<ac::StructCreateOp, ac::StructGetOp, ac::TableMapOp>(
              wire.endpoint.value.getDefiningOp()));
     out << "    const auto " << (borrow ? "&" : "") << wireName(index)
-        << " = " << *value << ";\n";
+        << " = ";
+    if (useWindow && wire.call)
+      out << "pyc_active_window ? pyc_active_window->" << wireName(index) << " : ";
+    out << *value << ";\n";
     if (emitAvailability && wire.call) {
       const auto &child = program.definitions[wire.call->definition];
       const auto &output = child.outputs[wire.call->output];
@@ -808,7 +840,7 @@ FailureOr<bool> BehavioralEmitter::emitOutputGroup(
     raw_ostream &out, const gfir::StructuredDefinition &definition,
     unsigned first, ArrayRef<unsigned> candidates, llvm::BitVector &emitted,
     StringRef instancePrefix, GroupKnownness *knownness,
-    SmallVectorImpl<CaptureGraphStep> *schedule) {
+    SmallVectorImpl<CaptureGraphStep> *schedule, bool useWindow) {
   const auto &initial = definition.wires[first];
   if (!initial.call)
     return false;
@@ -886,8 +918,19 @@ FailureOr<bool> BehavioralEmitter::emitOutputGroup(
     arguments.push_back(join(known, " && "));
     results.push_back(resultKnownName(first));
   }
-  out << "    const auto [" << join(results, ", ") << "] = " << instancePrefix << *member
-      << '.' << outputGroupName(**ordinal) << '(' << join(arguments, ", ") << ");\n";
+  out << "    const auto [" << join(results, ", ") << "] = ";
+  if (useWindow) {
+    out << "pyc_active_window ? " << moduleName(call.definition) << "::"
+        << outputGroupType(**ordinal) << '{';
+    llvm::interleaveComma(outputs, out, [&](unsigned result) {
+      out << "pyc_active_window->" << wireName(bindings.at(result));
+    });
+    if (!strategy.checkedInputs.empty())
+      out << ", false";
+    out << "} : ";
+  }
+  out << instancePrefix << *member << '.' << outputGroupName(**ordinal)
+      << '(' << join(arguments, ", ") << ");\n";
   for (unsigned index : members) {
     unsigned original = bindings.at(definition.wires[index].call->output);
     if (index != original)
