@@ -21,6 +21,7 @@ pyc_set_public_helpers
 cd "${PYC_ROOT_DIR}"
 # Reconfigure the existing native build; never create a second test toolchain.
 [[ -f "${PYC_BUILD_DIR}/CMakeCache.txt" ]] || pyc_die "build the CompilerDev testing profile first"
+package_tests=(tests/system/test_gfir_functional_step.py)
 nightly_python_tests=(
   tests/system/test_functional_float_source.py
   tests/system/test_functional_numeric_source.py
@@ -32,7 +33,6 @@ nightly_python_tests=(
   tests/system/test_physical_projection_rejections.py
   tests/system/test_source_system_execution.py
   tests/system/test_shared_execution_models.py
-  tests/system/test_gfir_functional_step.py
   tests/system/test_clocked_fixedpoint.py
   tests/system/test_installed_model_project.py
   tests/system/test_boolean_record_fields.py
@@ -67,12 +67,13 @@ nightly_python_tests=(
   tests/system/test_publication_process_recovery.py
   tests/system/test_cmake_presets.py
 )
+if [[ "$tier" == nightly ]]; then
+  package_tests+=("${nightly_python_tests[@]}")
+fi
 cmake -S "${PYC_ROOT_DIR}" -B "${PYC_BUILD_DIR}" -DPYC_BUILD_TESTING=ON -DPYC_TEST_TIER="${tier}"
 if ((list_only)); then
   pyc_list_tests api "$tier" "${PYC_BUILD_DIR}"
-  if [[ "$tier" == nightly ]]; then
-    printf "Nightly Python tests: %s\n" "${nightly_python_tests[*]}" >&2
-  fi
+  printf "Installed Python tests: %s\n" "${package_tests[*]}" >&2
   exit 0
 fi
 pyc_list_tests api "$tier" "${PYC_BUILD_DIR}" \
@@ -85,8 +86,6 @@ if [[ -f "${PYC_BUILD_DIR}/api-${tier}.xml" ]]; then
   cp "${PYC_BUILD_DIR}/api-${tier}.xml" "${docs_gate_dir}/api-${tier}.xml"
 fi
 ((status == 0)) || exit "$status"
-if [[ "$tier" == nightly ]]; then
-  "${PYC_PYTHON_EXECUTABLE:-python3}" -m pytest -q "${nightly_python_tests[@]}" \
-    --junitxml="${docs_gate_dir}/api-package-nightly.xml"
-fi
+"${PYC_PYTHON_EXECUTABLE:-python3}" -m pytest -q "${package_tests[@]}" \
+  --junitxml="${docs_gate_dir}/api-package-${tier}.xml"
 pyc_finish_test_run api "$tier" "common-ir-source-runtime"

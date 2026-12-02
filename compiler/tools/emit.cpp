@@ -14,6 +14,7 @@
 #include "pycircuit/Dialect/GFIR/GFIRDialect.h"
 #include "pycircuit/Dialect/GFIR/StructuredProgram.h"
 #include "pycircuit/Dialect/ACIR/HardwareAnalysis.h"
+#include "pycircuit/Dialect/ACIR/HardwareDomains.h"
 #include "pycircuit/Dialect/ACIR/SourceUnitValidation.h"
 #include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/DenseSet.h"
@@ -58,7 +59,8 @@ bool knownNonzeroLiteral(Value value) {
   return false;
 }
 
-bool operationNeedsFourState(Operation *operation) {
+bool operationNeedsFourState(
+    Operation *operation, const acir::ac::HardwareAnalysis *analysis = nullptr) {
   if (operation->hasAttr("ac.verification_observer"))
     return true;
   if (auto constant = dyn_cast<acir::ac::BitsConstant4Op>(operation))
@@ -69,10 +71,19 @@ bool operationNeedsFourState(Operation *operation) {
   if (auto binary = dyn_cast<acir::ac::BitsBinaryOp>(operation))
     return (binary.getOpcode() == "udiv" || binary.getOpcode() == "urem") &&
            !knownNonzeroLiteral(binary.getRhs());
-  return isa<acir::ac::TableGetOp>(operation);
+  auto lookup = dyn_cast<acir::ac::TableGetOp>(operation);
+  if (!lookup)
+    return false;
+  if (!analysis)
+    return true;
+  auto inRange = acir::ac::isKnownInRangeTableSelection(
+      lookup.getInput(), lookup.getIndex(), *analysis, {}, lookup);
+  return failed(inRange) || !*inRange;
 }
 
-bool structuredNeedsFourState(const acir::gfir::StructuredProgram &program) {
+bool structuredNeedsFourState(ModuleOp package,
+                              const acir::gfir::StructuredProgram &program) {
+  acir::ac::HardwareAnalysis analysis(package);
   llvm::StringMap<const acir::gfir::StructuredDefinition *> definitions;
   for (const auto &definition : program.definitions) {
     auto module = definition.module;
@@ -91,7 +102,7 @@ bool structuredNeedsFourState(const acir::gfir::StructuredProgram &program) {
                                 !definition.clocked->memories.empty())))
       return true;
     auto result = module.walk([&](Operation *operation) {
-      if (operationNeedsFourState(operation))
+      if (operationNeedsFourState(operation, &analysis))
         return WalkResult::interrupt();
       if (auto instance = dyn_cast<acir::gfir::InstanceOp>(operation))
         if (auto child = definitions.lookup(instance.getCalleeAttr().getValue()))
@@ -158,6 +169,8 @@ LogicalResult emitStructuredCpp(ModuleOp package, StringRef format, StringRef cp
       })) {
     uncompacted = package.clone();
     if (acir::gfir::compactStructuredHistoryState(package, *program)) {
+      if (failed(mlir::verify(package)))
+        return failure();
       auto compacted = [&] {
         ScopedDiagnosticHandler quiet(package.getContext(), [](Diagnostic &) {
           return success();
@@ -180,7 +193,12 @@ LogicalResult emitStructuredCpp(ModuleOp package, StringRef format, StringRef cp
         return !definition.clockedCalls.empty();
       })) {
     unprojected = package.clone();
-    if (acir::gfir::projectStructuredStateReads(package, *program)) {
+    // Keep memoized Rule snapshots on the established emission path. The
+    // explicit GFIR pass can also forward projections of those Rule results.
+    if (acir::gfir::projectStructuredFields(package, *program,
+                                            /*committedStateOnly=*/true)) {
+      if (failed(mlir::verify(package)))
+        return failure();
       auto projected = [&] {
         ScopedDiagnosticHandler quiet(package.getContext(), [](Diagnostic &) {
           return success();
@@ -198,7 +216,9 @@ LogicalResult emitStructuredCpp(ModuleOp package, StringRef format, StringRef cp
       }
     }
   }
-  auto parts = acir::compiler::emitBehavioralCpp(package, *program, !cppEntry.empty());
+  auto parts = acir::compiler::emitBehavioralCpp(
+      package, *program, cppEntry == "known-pure" || cppEntry == "atomic-step",
+      cppEntry == "observed-replay");
   if (failed(parts))
     return failure();
   if (format == "source") {
@@ -230,7 +250,7 @@ LogicalResult emitStructuredCpp(ModuleOp package, StringRef format, StringRef cp
         {"source", sourceOwner(group.sourceOwner)},
         {"header_path", group.headerPath}, {"source_path", group.sourcePath},
         {"header", group.header}, {"implementation", group.source}});
-  bool needsFourState = structuredNeedsFourState(*program);
+  bool needsFourState = structuredNeedsFourState(package, *program);
   llvm::json::Array sampleRows;
   for (Attribute raw : program->samples) {
     StringRef row = cast<StringAttr>(raw).getValue();
@@ -301,6 +321,10 @@ int main(int argc, char **argv) {
   bool optionsValid = argc >= 4 && (argc % 2 == 0);
   for (int i = 2; optionsValid && i + 1 < argc; i += 2) {
     StringRef option(argv[i]);
+    if (StringRef(argv[i + 1]).empty()) {
+      optionsValid = false;
+      break;
+    }
     if (option == "--target" && target.empty())
       target = argv[i + 1];
     else if (option == "--format")
@@ -319,13 +343,15 @@ int main(int argc, char **argv) {
       (rtlMode != "managed" && rtlMode != "physical") ||
       (target != "verilog" && rtlMode != "managed") ||
       (!inputStage.empty() && inputStage != "gfir") ||
-      (!cppEntry.empty() && ((cppEntry != "known-pure" && cppEntry != "atomic-step") ||
-                             inputStage != "gfir")) ||
+      (!cppEntry.empty() && (inputStage != "gfir" ||
+                             (cppEntry != "known-pure" && cppEntry != "atomic-step" &&
+                              cppEntry != "observed-replay"))) ||
       (cppEntry == "atomic-step" && format != "json") ||
       (inputStage == "gfir" && target != "cpp")) {
     llvm::errs() << "usage: pycircuit-emit FINAL.ac --target cpp|verilog "
                     "[--format json|source] [--rtl-mode managed|physical]\n"
-                    "       pycircuit-emit GFIR.mlir --input-stage gfir --target cpp [--cpp-entry known-pure|atomic-step]\n";
+                    "       pycircuit-emit GFIR.mlir --input-stage gfir --target cpp "
+                    "[--cpp-entry known-pure|atomic-step|observed-replay]\n";
     return 2;
   }
   bool physical = rtlMode == "physical";

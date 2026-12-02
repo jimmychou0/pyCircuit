@@ -22,13 +22,13 @@ from ._generated_bundle import (
 from ._model_run import _write
 from ._publication import _paths_conflict, _publication_owner_generated
 from ._publication_fs import _PublicationFileSystem
-from ._run import _invoke
+from ._run import _check_cmake_source, _invoke
 from ._source_capture import _read_stable_file_bytes
 
 _PROTOCOL = "atomic_step_v1"
 _WORD = struct.Struct("<Q")
 
-# Timing starts after request decoding and allocation, and includes recording
+# Timing starts after request decoding and includes recording
 # the complete ordered result and every state write. File I/O is outside it.
 _DRIVER = r"""
 #include "pycircuit_system.hpp"
@@ -71,9 +71,6 @@ void execute(std::istream &in, std::ostream &out) {
   if (in.peek() != std::char_traits<char>::eof())
     throw std::runtime_error("trailing functional input");
   std::vector<Outputs> events;
-  if (requested > events.max_size())
-    throw std::runtime_error("functional output is too large");
-  events.reserve(requested);
   Word status = 0;
   const auto begin = std::chrono::steady_clock::now();
   for (Word step = 0; step != requested; ++step) {
@@ -324,21 +321,51 @@ def _load_plan(generated):
     return plan, execution
 
 
+def _verify_build_owner(fs, build, owner_path, owner):
+    # Check output names before the owner receipt. Another functional process
+    # always publishes ownership before it places any outputs in the directory.
+    occupied = any(
+        fs.kind(build / name) is not None
+        for name in (
+            "CMakeCache.txt",
+            "generated",
+            "adapter",
+            "native",
+            "results.json",
+            "run-execution.json",
+        )
+    )
+    if fs.kind(owner_path) is None:
+        if occupied:
+            raise _DriverError(
+                "functional build directory overlaps existing build output"
+            )
+        return False
+    if fs.read_json(owner_path) != owner:
+        raise _DriverError(
+            "functional build directory belongs to a different source or SDK"
+        )
+    return True
+
+
 def run_atomic_step(source, inputs, build, installed, package, timeout):
     fs = _PublicationFileSystem()
-    for path in (source, inputs, build):
-        fs.assert_no_symlink_chain(path)
+    paths = tuple(path.absolute() for path in (source, inputs, build))
+    normalized = tuple(fs.absolute(path) for path in paths)
+    for original, canonical in zip(paths, normalized, strict=True):
+        fs.assert_no_symlink_chain(original)
+        if canonical != original:
+            fs.assert_no_symlink_chain(canonical)
+    source, inputs, build = (path.resolve() for path in normalized)
     if any(_paths_conflict(build, path) for path in (source, inputs)):
         raise _DriverError("functional build directory must be outside its inputs")
-    fs.require_kind(source, "file")
-    fs.require_kind(inputs, "file")
-    requests = _read_stable_file_bytes(inputs)
-    suffix = ".exe" if os.name == "nt" else ""
-    emitter = installed / "bin" / f"pycircuit-emit{suffix}"
-    if not emitter.is_file():
-        raise _DriverError(
-            "functional GFIR run requires the installed CompilerDev emitter"
-        )
+    owner_path = build / "functional-build.json"
+    owner = {
+        "schema": "pycircuit-atomic-step-build-v1",
+        "source": str(source),
+        "toolchain": str(installed),
+    }
+    _verify_build_owner(fs, build, owner_path, owner)
     build.mkdir(parents=True, exist_ok=True)
     lock = build / ".functional.lock"
     if fs.kind(lock) is None:
@@ -348,37 +375,37 @@ def run_atomic_step(source, inputs, build, installed, package, timeout):
             pass
     with fs.lock(lock, shared=False), tempfile.TemporaryDirectory(dir=build) as attempt:
         attempt = Path(attempt)
-        owner_path = build / "functional-build.json"
-        owner = {
-            "schema": "pycircuit-atomic-step-build-v1",
-            "source": str(source.resolve()),
-            "toolchain": str(installed),
-        }
-        if fs.kind(owner_path) is None:
-            owned_names = (
-                "CMakeCache.txt",
-                "generated",
-                "adapter",
-                "native",
-                "results.json",
-                "run-execution.json",
-            )
-            if any(fs.kind(build / name) is not None for name in owned_names):
-                raise _DriverError(
-                    "functional build directory overlaps existing build output"
-                )
+        if not _verify_build_owner(fs, build, owner_path, owner):
             fs.write_json_atomic(owner_path, attempt / owner_path.name, owner)
-        elif fs.read_json(owner_path) != owner:
-            raise _DriverError(
-                "functional build directory belongs to a different source or SDK"
-            )
 
+        result_path = build / "results.json"
         run_receipt = build / "run-execution.json"
+        fs.remove_file(result_path)
         fs.write_json_atomic(
             run_receipt,
             attempt / run_receipt.name,
             {"schema": "pycircuit-atomic-step-run-v1", "status": "incomplete"},
         )
+        fs.require_kind(source, "file")
+        fs.require_kind(inputs, "file")
+        requests = _read_stable_file_bytes(inputs)
+        suffix = ".exe" if os.name == "nt" else ""
+        emitter = installed / "bin" / f"pycircuit-emit{suffix}"
+        if not emitter.is_file():
+            raise _DriverError(
+                "functional GFIR run requires the installed CompilerDev emitter"
+            )
+        adapter = build / "adapter"
+        native = build / "native"
+        for path in (adapter / "CMakeLists.txt", adapter / "main.cpp", native):
+            fs.assert_no_symlink_chain(path)
+        cache = native / "CMakeCache.txt"
+        ninja = native / "build.ninja"
+        if fs.kind(cache) is not None or fs.kind(ninja) is not None:
+            fs.require_kind(cache, "file")
+            _check_cmake_source(
+                _read_stable_file_bytes(cache).decode("utf-8").splitlines(), adapter
+            )
         generated = build / "generated"
         started = time.perf_counter()
         emit_command(
@@ -396,10 +423,6 @@ def run_atomic_step(source, inputs, build, installed, package, timeout):
         with vector.open("wb") as stream:
             requested = _requests(plan, requests, stream)
 
-        adapter = build / "adapter"
-        native = build / "native"
-        for path in (adapter / "CMakeLists.txt", adapter / "main.cpp", native):
-            fs.assert_no_symlink_chain(path)
         adapter.mkdir(exist_ok=True)
         _write(adapter / "main.cpp", _driver_source(plan))
         _write(
@@ -413,7 +436,7 @@ def run_atomic_step(source, inputs, build, installed, package, timeout):
         )
         env = dict(os.environ, PYC_TOOLCHAIN_ROOT=str(installed))
         started = time.perf_counter()
-        if not (native / "build.ninja").is_file():
+        if not ninja.is_file():
             _invoke(
                 [
                     "cmake",
@@ -460,8 +483,8 @@ def run_atomic_step(source, inputs, build, installed, package, timeout):
             "inputs_sha256": hashlib.sha256(requests).hexdigest(),
             "executable": str(executable),
         }
-        for name, data in (("results.json", result), ("run-execution.json", metrics)):
-            fs.write_json_atomic(build / name, attempt / name, data)
+        fs.write_json_atomic(result_path, attempt / result_path.name, result)
+        fs.write_json_atomic(run_receipt, attempt / run_receipt.name, metrics)
         if result["failure"] is not None:
             raise _DriverError(
                 f"functional step {result['committed_steps']} failed: {result['failure']}"

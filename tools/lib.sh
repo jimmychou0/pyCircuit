@@ -77,7 +77,7 @@ if not names:
 (folder / f"{suite}-{tier}-summary.json").write_text(json.dumps({
     "run_id": folder.name, "suite": suite, "tier": tier, "status": "pass",
     "scope": scope, "ctest_count": len(names), "tests": names,
-    "package_tests": suite == "api" and tier == "nightly",
+    "package_tests": suite == "api",
 }, indent=2) + "\n")
 PYTHON
   pyc_log "${suite} ${tier} passed; selection and results: ${docs_gate_dir}"

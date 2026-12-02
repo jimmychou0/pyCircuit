@@ -51,7 +51,7 @@ package tests and receipts. No new native executable is needed for this split.
 
 | Entry point | Gate | Additional nightly coverage |
 | --- | --- | --- |
-| API/framework | Native API/runtime GTests; IR/pass lit; source interface/check diagnostics and output protection | Remaining source/codegen matrices, native source-check execution, Runtime/CompilerDev install, public emit/source maps, incremental builds, relocation, publication recovery and presets |
+| API/framework | Native API/runtime GTests; IR/pass lit; source interface/check diagnostics and output protection; installed GFIR functional execution | Remaining source/codegen matrices, native source-check execution, Runtime/CompilerDev install, public emit/source maps, incremental builds, relocation, publication recovery and presets |
 | Examples | `hello_counter`, `multi_outputs`, `struct_transform`, `enum_payload_pipeline`, `rob`, `table_rule`, `queue_rule_pipeline`, each compile/link/dual emit and workers 1/2/RTL | Every registered example, including full-duration `digital_clock` and BF16 checks |
 
 The example registry is explicit. Gate configures only its seven smoke designs,
@@ -62,8 +62,9 @@ contracts and rejection boundaries. An example pass does not substitute for API
 coverage of unsupported historical designs.
 
 `check-pycircuit` runs native/lit API tests only, selecting the cached
-`PYC_TEST_TIER` (`gate` by default). The API script explicitly sets this on every
-invocation and additionally runs its explicitly listed public-flow/package tests for nightly.
+`PYC_TEST_TIER` (`gate` by default). The API script sets this on every invocation
+and runs the installed functional execution tests on both tiers. Nightly adds
+the remaining public-flow and package tests.
 Uncovered historical API drafts have been removed. Retained semantic tests and
 independent oracles remain in their existing owners. CTest labels `api`
 and `examples` describe ownership; `gate` and `nightly` describe selection. Gate

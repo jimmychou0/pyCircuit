@@ -38,6 +38,9 @@ def cmake_case(tmp_path: Path):
     )
     source.mkdir()
     (toolchain / "bin").mkdir(parents=True)
+    (toolchain / "lib").mkdir()
+    runtime = toolchain / "lib/libpyc6_runtime.a"
+    runtime.write_bytes(b"!<arch>\n")
     for name in (
         "pycircuit",
         "pycircuit-source-unit",
@@ -57,7 +60,8 @@ def cmake_case(tmp_path: Path):
             f"""
 cmake_minimum_required(VERSION 3.25)
 project(example_system_selection LANGUAGES CXX)
-add_library(pycircuit::pyc6_runtime INTERFACE IMPORTED)
+add_library(pycircuit::pyc6_runtime STATIC IMPORTED)
+set_target_properties(pycircuit::pyc6_runtime PROPERTIES IMPORTED_LOCATION "{runtime}")
 set(PYCIRCUIT_DRIVER_EXECUTABLE "{toolchain}/bin/pycircuit")
 set(PYCIRCUIT_TOOLCHAIN_ROOT "{toolchain}")
 set(PYCIRCUIT_RUNTIME_INCLUDE_DIR "{toolchain}/include")

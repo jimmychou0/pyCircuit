@@ -51,7 +51,6 @@ int main() {
     root.data = bits<8>(data);
     root.Work();
     expect(root.first, lanes[0]);
-    expect(root.second, lanes[1]);
     expect(root.third, lanes[2]);
     expect(root.digest, digest);
     root.Xfer();

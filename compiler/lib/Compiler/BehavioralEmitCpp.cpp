@@ -596,6 +596,11 @@ struct WholeOutput {
   bool state;
 };
 
+struct SnapshotField {
+  unsigned port;
+  unsigned wire;
+};
+
 struct WholeInput {
   BlockArgument argument;
   std::string type;
@@ -727,8 +732,10 @@ void pureAvailabilitySignature(raw_ostream &out, const gfir::StructuredDefinitio
 
 class BehavioralEmitter {
 public:
-  BehavioralEmitter(ModuleOp package, const gfir::StructuredProgram &program, bool knownPureEntry)
-      : program(program), knownPureEntry(knownPureEntry), analysis(package), common(package, analysis) {}
+  BehavioralEmitter(ModuleOp package, const gfir::StructuredProgram &program,
+                    bool knownPureEntry, bool observedReplay)
+      : program(program), knownPureEntry(knownPureEntry), observedReplay(observedReplay),
+        analysis(package), common(package, analysis) {}
   // Pure entries can be linked from independently generated root packages.
   std::string moduleName(unsigned index) const {
     auto name = "pyc_gfir_module_" + std::to_string(index);
@@ -925,6 +932,7 @@ private:
 
   const gfir::StructuredProgram &program;
   bool knownPureEntry;
+  bool observedReplay;
   ac::HardwareAnalysis analysis;
   HardwareEmitContext common;
   TableWireTypes tableWireTypes;
@@ -935,6 +943,7 @@ private:
   SmallVector<SmallVector<OutputGroup>> outputGroups;
   SmallVector<llvm::BitVector> usedOutputs;
   SmallVector<llvm::DenseMap<unsigned, WholeOutput>> wholeOutputs;
+  SmallVector<llvm::DenseMap<unsigned, SnapshotField>> snapshotFields;
   llvm::DenseMap<Operation *, WholeInput> wholeInputs;
   llvm::BitVector memoizedRules;
   llvm::DenseMap<Operation *, unsigned> bitRegionMemos;
@@ -961,6 +970,7 @@ private:
 
 LogicalResult BehavioralEmitter::planWholeOutputs() {
   wholeOutputs.resize(program.definitions.size());
+  snapshotFields.resize(program.definitions.size());
   for (auto [index, definition] : llvm::enumerate(program.definitions)) {
     auto module = definition.module;
     auto yield = cast<gfir::YieldOp>(module.getBody().front().getTerminator());
@@ -1019,6 +1029,37 @@ LogicalResult BehavioralEmitter::planWholeOutputs() {
       wholeOutputs[index].try_emplace(port, WholeOutput{std::move(*type),
                                                        std::move(source), snapshot, first.state.has_value()});
     }
+    llvm::DenseMap<unsigned, unsigned> snapshots;
+    for (const auto &output : definition.outputs) {
+      auto wide = wholeOutputs[index].find(output.port.port);
+      if (wide != wholeOutputs[index].end() && wide->second.snapshot)
+        snapshots.try_emplace(output.wire, output.port.port);
+    }
+    if (snapshots.empty())
+      continue;
+    for (auto [result, output] : llvm::enumerate(definition.outputs)) {
+      if (!output.requiresPreparation || !output.port.path.empty() ||
+          wholeOutputs[index].contains(output.port.port) ||
+          !isa<ac::BitsType>(definition.wires[output.wire].type) ||
+          definition.wires[output.wire].width > 64)
+        continue;
+      unsigned source = output.wire;
+      // A Struct construction/projection forwards exactly one typed leaf.
+      // Stop before any computation or change of availability.
+      while (isa_and_nonnull<ac::StructCreateOp, ac::StructGetOp>(
+          definition.wires[source].endpoint.value.getDefiningOp())) {
+        auto next = forwardedBits(definition, source);
+        if (!next)
+          break;
+        source = *next;
+      }
+      auto owner = snapshots.find(source);
+      if (owner == snapshots.end() ||
+          (!definition.wireAvailability.empty() &&
+           definition.wireAvailability[source] != definition.wireAvailability[output.wire]))
+        continue;
+      snapshotFields[index].try_emplace(result, SnapshotField{owner->second, source});
+    }
   }
   return success();
 }
@@ -1041,8 +1082,10 @@ void BehavioralEmitter::planEvaluationMemoization() {
         !rule.observations.empty())
       continue;
     // Other outputs may read committed state via the ordinary getters.
-    if (llvm::any_of(definition.outputs, [&](const gfir::StructuredOutput &output) {
-          return output.requiresPreparation && !wholeOutputs[index].contains(output.port.port);
+    if (llvm::any_of(llvm::enumerate(definition.outputs), [&](const auto &entry) {
+          const auto &[result, output] = entry;
+          return output.requiresPreparation && !wholeOutputs[index].contains(output.port.port) &&
+                 !snapshotFields[index].contains(result);
         }))
       continue;
 
@@ -1129,7 +1172,14 @@ LogicalResult BehavioralEmitter::declareModule(raw_ostream &out, unsigned index)
       continue;
     out << "  ";
     signature(out, definition, tableWireTypes, result);
-    out << ";\n";
+    auto field = snapshotFields[index].find(result);
+    if (field == snapshotFields[index].end()) {
+      out << ";\n";
+    } else {
+      const auto &source = field->second;
+      out << " { return " << graphLeaf(definition.wires[source.wire],
+                                       wholeOutputName(source.port) + "()") << "; }\n";
+    }
     if (!isClocked(definition) && !definition.wireAvailability.empty() &&
         !definition.wireAvailability[definition.outputs[result].wire].empty()) {
       out << "  ";
@@ -1333,7 +1383,8 @@ LogicalResult BehavioralEmitter::declareModule(raw_ostream &out, unsigned index)
           out << "  bool " << assertionName(ruleIndex,
               definition.clocked->checkOffsets.lookup(assertion)) << " = false;\n";
     for (auto [result, output] : llvm::enumerate(definition.outputs)) {
-      if (!output.requiresPreparation || wide.contains(output.port.port))
+      if (!output.requiresPreparation || wide.contains(output.port.port) ||
+          snapshotFields[index].contains(result))
         continue;
       auto type = graphType(definition.wires[output.wire], tableWireTypes);
       out << "  " << type << ' ' << preparedName(result) << " = " << type
@@ -1352,6 +1403,8 @@ LogicalResult BehavioralEmitter::declareModule(raw_ostream &out, unsigned index)
 
 LogicalResult BehavioralEmitter::emitOutput(raw_ostream &out, unsigned index,
                                            unsigned result) {
+  if (snapshotFields[index].contains(result))
+    return success();
   const auto &definition = program.definitions[index];
   const auto &wide = wholeOutputs[index];
   const auto &output = definition.outputs[result];
@@ -1792,6 +1845,9 @@ FailureOr<FinalCppSourceParts> BehavioralEmitter::emit() {
     fifoWindowPartitions.clear();
   if (!fifoWindowPartitions.empty())
     parts.supportHeader += "#include <span>\n#include <vector>\nclass pyc_dut;\n";
+  if (observedReplay)
+    parts.supportHeader += "#include <algorithm>\n#include <bitset>\n#include <functional>\n"
+                           "#include <span>\nclass pyc_dut;\n";
   if (usesModelSupport || system)
     parts.supportHeader += "#include <gfsim/sampled_clock.h>\n";
   if (usesModelSupport)
@@ -1843,8 +1899,9 @@ FailureOr<FinalCppSourceParts> BehavioralEmitter::emit() {
 } // namespace
 
 FailureOr<FinalCppSourceParts>
-emitBehavioralCpp(ModuleOp package, const gfir::StructuredProgram &program, bool knownPureEntry) {
-  return BehavioralEmitter(package, program, knownPureEntry).emit();
+emitBehavioralCpp(ModuleOp package, const gfir::StructuredProgram &program,
+                  bool knownPureEntry, bool observedReplay) {
+  return BehavioralEmitter(package, program, knownPureEntry, observedReplay).emit();
 }
 
 } // namespace acir::compiler

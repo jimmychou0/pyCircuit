@@ -35,7 +35,7 @@ def _status_from_json(path: Path) -> tuple[str, str]:
     if "ctest_count" in data:
         note = f"{data['ctest_count']} CTest entries; {data.get('scope', '')}"
         if data.get("package_tests"):
-            note += "; package installation tests"
+            note += "; installed package tests"
     if "results" in data and isinstance(data["results"], dict):
         # Aggregate matrix-style summary.json used by closure runs.
         results = data["results"]

@@ -311,8 +311,10 @@ def test_api_nightly_keeps_all_current_public_flow_oracles() -> None:
         r'if \[\[ "\$tier" == nightly \]\]; then(.*?)\nfi', api, re.DOTALL
     )
     assert any(
-        '-m pytest -q "${nightly_python_tests[@]}"' in branch for branch in branches
+        'package_tests+=("${nightly_python_tests[@]}")' in branch for branch in branches
     )
+    assert '-m pytest -q "${package_tests[@]}"' in api
+    assert "package_tests=(tests/system/test_gfir_functional_step.py)" in api
 
 
 def _workflow_env(text: str, name: str) -> str:

@@ -43,6 +43,16 @@ def _invoke(
         raise _DriverError(f"command failed ({result.returncode}): {' '.join(command)}")
 
 
+def _check_cmake_source(cache_lines: list[str], source: Path) -> None:
+    owners = [
+        Path(line.partition("=")[2])
+        for line in cache_lines
+        if line.startswith("CMAKE_HOME_DIRECTORY:INTERNAL=")
+    ]
+    if owners != [source]:
+        raise _DriverError("build directory belongs to a different CMake source")
+
+
 def _run_toolchain(toolchain: str | None) -> tuple[Path, Path]:
     prefix = toolchain or os.environ.get("PYC_TOOLCHAIN_ROOT")
     installed = (
@@ -76,6 +86,8 @@ def run_command(
     memory: str | None = None,
     input_stage: str | None = None,
 ) -> None:
+    if input_stage not in (None, "gfir"):
+        raise _DriverError("run input stage must be gfir when specified")
     if input_stage == "gfir":
         if (
             execution != "functional"
@@ -93,15 +105,13 @@ def run_command(
         from ._functional_run import run_atomic_step
 
         installed, package = _run_toolchain(toolchain)
-        source_file = Path(source).absolute()
+        source_file = Path(source)
         build = (
-            Path(build_dir).absolute()
+            Path(build_dir)
             if build_dir is not None
             else Path.cwd() / ".pycircuit_out/run" / source_file.name / "functional"
         )
-        run_atomic_step(
-            source_file, Path(inputs).absolute(), build, installed, package, timeout
-        )
+        run_atomic_step(source_file, Path(inputs), build, installed, package, timeout)
         return
     if execution not in (None, "functional", "timing"):
         raise _DriverError("execution must be functional or timing")
@@ -158,16 +168,11 @@ def run_command(
         raise _DriverError("run requires a build directory outside the example sources")
     cache = build / "CMakeCache.txt"
     if cache.is_file():
-        owners = [
-            line.partition("=")[2]
-            for line in cache.read_text().splitlines()
-            if line.startswith("CMAKE_HOME_DIRECTORY:INTERNAL=")
-        ]
-        if owners != [str(directory)]:
-            raise _DriverError("build directory belongs to a different CMake source")
+        cache_lines = cache.read_text().splitlines()
+        _check_cmake_source(cache_lines, directory)
         selections = [
             line.partition("=")[2]
-            for line in cache.read_text().splitlines()
+            for line in cache_lines
             if line.startswith("PYC_EXAMPLE_RUN_TARGET:")
         ]
         if selections != [target]:
@@ -181,7 +186,7 @@ def run_command(
         ):
             found = [
                 line.partition("=")[2]
-                for line in cache.read_text().splitlines()
+                for line in cache_lines
                 if line.startswith(key + ":")
             ]
             if found != [selected] if selected is not None else found not in ([], [""]):

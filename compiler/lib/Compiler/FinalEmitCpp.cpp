@@ -423,6 +423,7 @@ void appendCppDutHeader(FinalCppSourceParts &parts,
          "}\n";
   if (clockWindow)
     emitClockWindow(out, inputs, windowClock, windowReset);
+  out << parts.dutDeclarations;
   out << "private:\n  class System final : public gfsim::SimSystem {\n";
   if (hasChecks)
     out << "  public:\n    explicit System(pyc_root &root) noexcept : "

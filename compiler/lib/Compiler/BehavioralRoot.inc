@@ -400,6 +400,114 @@ LogicalResult BehavioralEmitter::emitKnownPureRoot(raw_ostream &header, raw_ostr
   return success();
 }
 
+static void emitObservedReplay(
+    raw_ostream &out, ArrayRef<std::string> outputs, ArrayRef<uint64_t> widths,
+    ArrayRef<std::pair<unsigned, std::string>> companions) {
+  out << "class pyc_dut::ObservedReplay final {\n"
+      << "  using Demand = std::bitset<" << widths.size() << ">;\n"
+      << "  using Availability = gfsim::wire<gfsim::Bits<1>>;\n"
+      << "  static constexpr std::array<unsigned, " << widths.size() << "> widths{";
+  llvm::interleaveComma(widths, out, [&](uint64_t width) { out << width; });
+  out << "};\n"
+      << "  static constexpr std::array<bool, " << widths.size() << "> conditional{";
+  llvm::interleaveComma(llvm::seq<unsigned>(0, widths.size()), out, [&](unsigned result) {
+    out << (llvm::any_of(companions, [&](const auto &entry) { return entry.first == result; })
+                ? "true" : "false");
+  });
+  out << "};\n";
+  out << R"cpp(public:
+  explicit ObservedReplay(std::size_t workers = 1) : dut_(workers) {
+    dut_.system_.Build();
+    dut_.system_.Reset();
+  }
+
+  void reset() noexcept { dut_.system_.Reset(); }
+  gfsim::SimFailureInfo failureInfo() const noexcept { return dut_.system_.failureInfo(); }
+
+  template<unsigned Result, unsigned Low = 0, unsigned Width = widths.at(Result)>
+  struct Projection {
+    static_assert(Result < widths.size() && Width > 0 && Width <= widths[Result] &&
+                  Low <= widths[Result] - Width);
+    static_assert(!conditional[Result] || (Low == 0 && Width == widths[Result]),
+                  "partial observations require a root result without an availability companion");
+    static constexpr unsigned result = Result, low = Low, width = Width;
+    struct Record {
+      std::uint64_t epoch = 0;
+      gfsim::FourState<Width> value = gfsim::FourState<Width>::unknown();
+      Availability available;
+    };
+    std::span<const std::size_t> rows;
+    std::span<Record> records;
+  };
+
+  // Inputs and row indices remain immutable, and writable columns are
+  // disjoint, until the entire replay has returned.
+  template<unsigned... R, unsigned... L, unsigned... W>
+  gfsim::SimWindowResult run(std::span<const Inputs> samples,
+                            Projection<R, L, W>... projections) {
+    const auto valid = [&](const auto &column) {
+      return column.rows.size() == column.records.size() &&
+             (column.rows.empty() || column.rows.back() < samples.size()) &&
+             std::adjacent_find(column.rows.begin(), column.rows.end(),
+                                std::greater_equal<>{}) == column.rows.end();
+    };
+    if (!(valid(projections) && ...))
+      throw std::invalid_argument("invalid observed replay rows or record capacity");
+    if (!dut_.system_.OwnsOnly(*dut_.root_))
+      throw std::logic_error("observed replay requires a single generated root");
+    Demand demand;
+    struct ClearDemand {
+      const Demand *&slot;
+      ~ClearDemand() { slot = nullptr; }
+    } clear{dut_.root_->pyc_replay_demand};
+    auto columns = std::make_tuple(std::pair{projections, std::size_t{0}}...);
+    const auto requested = [](const auto &column, std::size_t row) {
+      return column.second < column.first.rows.size() && column.first.rows[column.second] == row;
+    };
+    return dut_.system_.Replay(samples.size(), [&](std::size_t row) {
+      demand.reset();
+      std::apply([&](const auto &...column) {
+        const auto select = [&](const auto &entry) {
+          if (requested(entry, row))
+            demand.set(entry.first.result);
+        };
+        (select(column), ...);
+      }, columns);
+      dut_.root_->pyc_replay_demand = &demand;
+      dut_.drive(samples[row]);
+    }, [&](std::size_t row) noexcept {
+      std::apply([&](auto &...column) {
+        const auto capture = [&](auto &entry) noexcept {
+          if (!requested(entry, row))
+            return;
+          const auto &projection = entry.first;
+          constexpr unsigned result = std::remove_cvref_t<decltype(projection)>::result;
+          constexpr unsigned low = std::remove_cvref_t<decltype(projection)>::low;
+          constexpr unsigned width = std::remove_cvref_t<decltype(projection)>::width;
+          const auto &root = *dut_.root_;
+          const auto &port = std::get<result>(std::tie()cpp";
+  llvm::interleaveComma(ArrayRef<std::string>(outputs).take_front(widths.size()), out,
+                        [&](const std::string &port) { out << "root." << port; });
+  out << R"cpp());
+          auto available = Availability::known(gfsim::Bits<1>{1});
+)cpp";
+  for (const auto &[ordinal, wire] : companions)
+    out << "          if constexpr (result == " << ordinal << ") available = root."
+        << wire << ";\n";
+  out << R"cpp(          entry.first.records[entry.second++] = {
+              dut_.system_.cycle(), pyc_behavior::slice<width>(port.packed(), low), available};
+        };
+        (capture(column), ...);
+      }, columns);
+    });
+  }
+
+private:
+  pyc_dut dut_;
+};
+)cpp";
+}
+
 LogicalResult BehavioralEmitter::emitRoot(FinalCppSourceGroup &group, bool inlineWork) {
   const auto &definition = program.definitions[program.rootIndex];
   auto root = definition.module;
@@ -408,6 +516,8 @@ LogicalResult BehavioralEmitter::emitRoot(FinalCppSourceGroup &group, bool inlin
   const bool resetIfOne = policy && policy.getAs<StringAttr>("reset").getValue() == "if_one";
   const bool system = entry.getKind() == "system";
   const bool observes = hasObservations(definition);
+  if (observedReplay && (system || observes))
+    return entry.emitOpError("observed replay requires a module root without source observations");
   const bool hasBatches = configuresBatches.test(program.rootIndex);
   llvm::BitVector pairedOutputs(definition.outputs.size());
   if (hasFifoReplay(definition)) {
@@ -450,9 +560,13 @@ LogicalResult BehavioralEmitter::emitRoot(FinalCppSourceGroup &group, bool inlin
   if (fifoWindowQueries)
     header << "  std::uint64_t pyc_fifo_window_limit(std::uint64_t limit) const noexcept {\n"
            << "    return pyc_body.fifoWindowLimit(limit);\n  }\n";
+  if (hasFifoReplay(definition) || observedReplay)
+    header << "private:\n  friend class ::pyc_dut;\n";
+  if (observedReplay)
+    header << "  const std::bitset<" << root.getFunctionType().getNumResults()
+           << "> *pyc_replay_demand = nullptr;\n";
   if (hasFifoReplay(definition)) {
-    header << "private:\n  friend class ::pyc_dut;\n"
-           << "  std::uint64_t pyc_preview_window_limit(std::uint64_t limit) const noexcept {\n"
+    header << "  std::uint64_t pyc_preview_window_limit(std::uint64_t limit) const noexcept {\n"
               "    return pyc_body.fifoWindowLimit<true>(limit);\n  }\n"
            << "  using pyc_window_inputs_type = " << moduleName(program.rootIndex)
            << "::WindowInputs;\n"
@@ -468,8 +582,10 @@ LogicalResult BehavioralEmitter::emitRoot(FinalCppSourceGroup &group, bool inlin
     header << "  }\n  void pyc_clear_window() noexcept {\n    pyc_body.pyc_clear_window();\n";
     if (reuseOutputs)
       header << "    pyc_reuse_low_outputs = false;\n";
-    header << "  }\npublic:\n";
+    header << "  }\n";
   }
+  if (hasFifoReplay(definition) || observedReplay)
+    header << "public:\n";
   if (definition.hasChecks())
     header << "  bool pyc_validate_checks(gfsim::SimFailureInfo &failure) const noexcept;\n";
   else
@@ -480,6 +596,7 @@ LogicalResult BehavioralEmitter::emitRoot(FinalCppSourceGroup &group, bool inlin
            << "  void DiscardNext() noexcept override;\n"
            << "  " << (inlineWork ? "inline " : "") << "void Xfer() noexcept override;\n";
   SmallVector<std::string> inputs, outputs;
+  SmallVector<uint64_t> outputWidths;
   llvm::json::Array inputRows, outputRows, controls;
   SmallVector<std::pair<unsigned, std::string>> companions;
   auto ports = [&](TypeRange types, ArrayAttr names, SmallVectorImpl<std::string> &wires,
@@ -506,8 +623,10 @@ LogicalResult BehavioralEmitter::emitRoot(FinalCppSourceGroup &group, bool inlin
       }
       llvm::json::Object row{{"ordinal", index}, {"name", original},
                              {"wire", *wire}, {"width", width}, {"fields", std::move(fields)}};
-      if (output)
+      if (output) {
         row["availability"] = nullptr;
+        outputWidths.push_back(width);
+      }
       rows.emplace_back(std::move(row));
     }
     return success();
@@ -625,10 +744,17 @@ LogicalResult BehavioralEmitter::emitRoot(FinalCppSourceGroup &group, bool inlin
   if (reuseAll)
     work << "    if (pyc_reuse_low_outputs) return;\n";
   for (auto [index, output] : llvm::enumerate(definition.outputs)) {
-    if (wide.contains(output.port.port)) {
-      if (assigned.insert(output.port.port).second)
+    const auto wholePort = wide.find(output.port.port);
+    if (wholePort != wide.end()) {
+      if (assigned.insert(output.port.port).second) {
+        // Whole-value getters are noexcept. Rule admission, checks, and other
+        // potentially failing evaluation are completed on the original path.
+        if (observedReplay && wholePort->second.state)
+          work << "    if (!pyc_replay_demand || pyc_replay_demand->test("
+               << output.port.port << "))\n  ";
         work << "    " << outputs[output.port.port] << " = pyc_body."
                << wholeOutputName(output.port.port) << "();\n";
+      }
       continue;
     }
     // The source leaf may be a scalar projected from a wider result port.
@@ -725,10 +851,16 @@ LogicalResult BehavioralEmitter::emitRoot(FinalCppSourceGroup &group, bool inlin
     configure = std::move(*observations);
     addCppSystemDriver(parts, clock, reset, program.samples, resetIfOne);
   }
+  if (observedReplay)
+    parts.dutDeclarations = "  class ObservedReplay;\n";
   appendCppDutHeader(parts, inputs, outputs, configure,
                      /*hasChecks=*/definition.hasChecks(), observes,
                      hasFifoReplay(definition) ? StringRef(clock) : StringRef{},
                      hasFifoReplay(definition) ? StringRef(reset) : StringRef{});
+  if (observedReplay) {
+    llvm::raw_string_ostream replay(parts.systemHeader);
+    emitObservedReplay(replay, outputs, outputWidths, companions);
+  }
   llvm::raw_string_ostream map(parts.portMap);
   map << llvm::json::Value(llvm::json::Object{
       {"schema_version", 1}, {"target", "cpp"}, {"inputs", std::move(inputRows)},

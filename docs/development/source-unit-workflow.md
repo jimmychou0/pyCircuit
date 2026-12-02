@@ -131,6 +131,30 @@ pycircuit-emit final.mlir --target cpp > final-cpp.json
 pycircuit-emit final.mlir --target verilog > rtl.json
 ```
 
+For closed four-state replay, emit the same verified GFIR with
+`--input-stage gfir --target cpp --cpp-entry observed-replay`. The generated
+`pyc_dut::ObservedReplay` owns a single module root without source
+observations and runs its ordinary samples in order. The driver supplies
+`pyc_dut::Inputs` for each sample and a
+`Projection<Result, Low, Width>` for each output or bit range it needs. Each
+projection pairs increasing sample indices with writable record slots of the
+same length. Keep inputs and indices immutable and use disjoint writable
+record spans during the call. Use the generated port map for result ordinals
+and field offsets. Read a result with an availability companion as a whole.
+
+The runner fills a record only after the corresponding sample succeeds. Its
+value comes from that sample's Work, and its epoch identifies the successful
+commit. A failed sample leaves its record slots untouched and stops replay.
+Unrequested outputs that directly expose committed aggregate state can skip
+publication. Ordinary DUT and RTL output interfaces remain eager.
+
+Use `pycircuit-opt --gfir-project-fields --gfir-verify` to materialize private
+field projections in a closed GFIR package for both backends. The pass follows
+static Struct fields and in-bounds constant Table rows through private calls.
+It keeps the original public root signatures and preserves the producing
+Rule's availability. Apply it explicitly when evaluating a projected package.
+HWIR can omit a private aggregate result with no consumers in the linked graph.
+
 Use `pyc_dut(workers)` or a generated System's `--workers` option to let a
 behavioral model dispatch eligible sibling module preparations through the
 built-in `gfsim::WorkExecutor`. The compiler follows the existing field
@@ -349,7 +373,8 @@ ports for state connected by that hardware's caller.
 
 ```sh
 pycircuit run transition.gfir --input-stage gfir --execution functional \
-  --inputs replay.json --build-dir /tmp/transition-run --toolchain "$PYC_TOOLCHAIN_ROOT"
+  --inputs replay.json --build-dir "$(pwd -P)/.pycircuit_out/transition-run" \
+  --toolchain "$PYC_TOOLCHAIN_ROOT"
 ```
 
 The replay is a JSON object with `initial` and `steps`. Key `initial` by
@@ -365,6 +390,8 @@ observations.
 The runner writes `results.json` with ordered committed results and final
 mutable state, and `run-execution.json` with execution timings. It checks
 a candidate evaluation and all enabled writes before publishing a step.
+Each attempt on an owned build directory clears the previous result and
+records an incomplete receipt before validating or executing the replay.
 A failed known-value check or enabled out-of-range write produces a failed
 run with the successful prefix and its state. The known-value entry checks
 live Table reads before merging their values through selects. A read can

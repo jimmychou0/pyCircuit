@@ -248,7 +248,7 @@ FailureOr<std::string> BehavioralEmitter::nativeScalarExpression(
     return args[0] + " ? " + args[1] + " : " + args[2];
   }
   if (auto concat = dyn_cast<ac::BitsConcatOp>(op)) {
-    std::string result = args.front();
+    std::string result = "std::uint64_t(" + args.front() + ")";
     for (unsigned i = 1; i < args.size(); ++i) {
       auto bits = operandWidth(concat.getOperand(i));
       if (failed(bits))
@@ -1190,7 +1190,7 @@ FailureOr<bool> BehavioralEmitter::emitKnownOutputGroup(
       std::string inRange = read->second.checkedSize
           ? "(" + key + " < " + std::to_string(read->second.checkedSize) + "ULL)" : "1ULL";
       if (read->second.range) {
-        expressions[index] = inRange;
+        expressions[index] = "std::uint64_t(" + inRange + ")";
       } else {
         auto row = "pyc_row_" + std::to_string(index);
         if (read->second.checkedSize)

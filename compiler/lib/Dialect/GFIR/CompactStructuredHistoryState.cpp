@@ -2,6 +2,7 @@
 #include "mlir/IR/Builders.h"
 #include "mlir/IR/IRMapping.h"
 #include "mlir/IR/SymbolTable.h"
+#include "llvm/ADT/DenseSet.h"
 #include "llvm/ADT/SmallPtrSet.h"
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/StringSet.h"
@@ -278,38 +279,56 @@ void applyHistory(mlir::ModuleOp package, const HistoryPlan &plan,
                 {named("pattern", string(text))})->getResult(0);
   };
   auto history = getField(historyField, table);
-  SmallVector<Value> previous(plan.updates.size());
-  for (auto [index, field, value] : llvm::zip(plan.scalars, scalarFields, initialScalars))
-    previous[index] = getField(field, value.getType());
-  for (auto [i, index] : llvm::enumerate(plan.history))
-    previous[index] = make(ac::TableGetOp::getOperationName(), {history, constantIndex(i)},
-                           {initial.getType(), bit})->getResult(0);
 
-  for (auto [index, update] : llvm::enumerate(plan.updates))
-    for (auto graphRead : update.graphReads) {
-      graphRead.getValue().replaceAllUsesWith(previous[index]);
-      graphRead.erase();
-    }
-  IRMapping mapping;
+  // Find the active expression slice first. The packed update replaces the
+  // per-lane shift and hold operations, so their old-state reads need no
+  // individual Table lookups.
   auto &body = rule.getBody().front();
-  mapping.map(body.getArguments(), rule.getCaptures());
-  for (auto [index, update] : llvm::enumerate(plan.updates))
-    for (auto read : update.ruleReads)
-      mapping.map(read.getValue(), previous[index]);
-
-  // Clone only the active values and their pure predecessors. The old
-  // per-state hold choices are expressed once on the whole packed value.
   auto appended = plan.updates[plan.history.front()].active;
   SmallVector<Value> work{appended};
   for (unsigned index : plan.scalars)
     work.push_back(plan.updates[index].active);
   llvm::SmallPtrSet<Operation *, 16> live;
+  llvm::SmallDenseSet<Value> liveCaptures;
   while (!work.empty()) {
     auto value = work.pop_back_val();
-    auto *op = value.getDefiningOp();
-    if (!mapping.contains(value) && op && live.insert(op).second)
-      work.append(op->operand_begin(), op->operand_end());
+    if (auto *op = value.getDefiningOp()) {
+      if (live.insert(op).second)
+        work.append(op->operand_begin(), op->operand_end());
+    } else {
+      liveCaptures.insert(value);
+    }
   }
+  auto needsPrevious = [&](unsigned index) {
+    const auto &update = plan.updates[index];
+    return llvm::any_of(update.ruleReads, [&](ReadOp read) {
+      return live.contains(read);
+    }) || llvm::any_of(update.graphReads, [&](ReadOp read) {
+      return llvm::any_of(read.getValue().getUses(), [&](OpOperand &use) {
+        return use.getOwner() != rule ||
+               liveCaptures.contains(body.getArgument(use.getOperandNumber()));
+      });
+    });
+  };
+  SmallVector<Value> previous(plan.updates.size());
+  for (auto [index, field, value] : llvm::zip(plan.scalars, scalarFields, initialScalars))
+    if (needsPrevious(index))
+      previous[index] = getField(field, value.getType());
+  for (auto [i, index] : llvm::enumerate(plan.history))
+    if (needsPrevious(index))
+      previous[index] = make(ac::TableGetOp::getOperationName(), {history, constantIndex(i)},
+                             {initial.getType(), bit})->getResult(0);
+
+  for (auto [index, update] : llvm::enumerate(plan.updates))
+    if (previous[index])
+      for (auto graphRead : update.graphReads)
+        graphRead.getValue().replaceAllUsesWith(previous[index]);
+  IRMapping mapping;
+  mapping.map(body.getArguments(), rule.getCaptures());
+  for (auto [index, update] : llvm::enumerate(plan.updates))
+    for (auto read : update.ruleReads)
+      if (live.erase(read))
+        mapping.map(read.getValue(), previous[index]);
   for (Operation &op : body)
     if (live.contains(&op))
       builder.clone(op, mapping);
@@ -373,8 +392,11 @@ void applyHistory(mlir::ModuleOp package, const HistoryPlan &plan,
   make(YieldOp::getOperationName());
 
   rule.erase();
-  for (const auto &update : plan.updates)
+  for (const auto &update : plan.updates) {
+    for (ReadOp read : update.graphReads)
+      read.erase();
     update.variable->erase();
+  }
 }
 
 } // namespace

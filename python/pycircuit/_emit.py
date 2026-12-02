@@ -362,7 +362,11 @@ def emit_command(
                     json.dumps(receipt, ensure_ascii=False, separators=(",", ":"))
                     + "\n"
                 ).encode("utf-8")
-                if atomic_step_emitter and fs.kind(destination) == "directory":
+                if (
+                    replace
+                    and atomic_step_emitter
+                    and fs.kind(destination) == "directory"
+                ):
                     prior = _read_generated_bundle(destination, owner, fs)
                     if prior.receipt == receipt_bytes and dict(prior.files) == {
                         relative: text.encode("utf-8")

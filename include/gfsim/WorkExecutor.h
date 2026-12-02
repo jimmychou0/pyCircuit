@@ -75,11 +75,10 @@ public:
     }
 
     std::lock_guard lock(runMutex_);
-    const Frame frame{this, currentFrame()};
+    const Frame frame = captureFrame();
     const std::size_t active = std::min(workers_, items.size());
     if (active == 1) {
-      FrameBinding binding(frame);
-      runSerial(items);
+      withFrame(frame, [&] { runSerial(items); });
       return;
     }
 
@@ -218,6 +217,7 @@ private:
   struct Frame {
     const WorkExecutor *pool;
     const Frame *parent;
+    const Frame *otherParent;
   };
 
   // Use the creating image's TLS for borrowed SDK pools. A callback may call
@@ -229,34 +229,79 @@ private:
   using FrameSlot = const Frame *&(*)() noexcept;
   const FrameSlot frameSlot_ = &localFrame;
 
-  const Frame *currentFrame() const noexcept {
-    if (const auto *frame = localFrame())
-      return frame;
-    return frameSlot_();
-  }
-
-  bool participates(const Frame *frame) const noexcept {
+  template <class Match>
+  static bool anyFrame(const Frame *frame, Match match) noexcept {
     for (; frame; frame = frame->parent)
-      if (frame->pool == this)
+      if (match(frame) || (frame->otherParent && anyFrame(frame->otherParent, match)))
         return true;
     return false;
   }
 
+  Frame captureFrame() const noexcept {
+    const Frame *local = localFrame();
+    const Frame *home = frameSlot_();
+    if (!local)
+      return {this, home, nullptr};
+    if (!home || local == home ||
+        anyFrame(local, [&](const Frame *ancestor) { return ancestor == home; }))
+      return {this, local, nullptr};
+    if (anyFrame(home, [&](const Frame *ancestor) { return ancestor == local; }))
+      return {this, home, nullptr};
+    // A callback reached through a different image can see two independent
+    // views of its caller ancestry. Carry both to a new background lane.
+    return {this, local, home};
+  }
+
+  bool participates(const Frame *frame) const noexcept {
+    return anyFrame(frame, [this](const Frame *ancestor) {
+      return ancestor->pool == this;
+    });
+  }
+
   class FrameBinding {
   public:
-    explicit FrameBinding(const Frame &frame)
-        : home_(frame.pool->frameSlot_()), oldHome_(std::exchange(home_, &frame)),
-          local_(localFrame()), oldLocal_(std::exchange(local_, &frame)) {}
-    ~FrameBinding() {
-      local_ = oldLocal_;
-      home_ = oldHome_;
-    }
+    FrameBinding(const Frame *&slot, const Frame &frame) noexcept
+        : slot_(slot), old_(std::exchange(slot_, &frame)) {}
+    ~FrameBinding() { slot_ = old_; }
+
   private:
-    const Frame *&home_;
-    const Frame *oldHome_;
-    const Frame *&local_;
-    const Frame *oldLocal_;
+    const Frame *&slot_;
+    const Frame *old_;
   };
+
+  struct PendingBindings {
+    const Frame *parent;
+    const PendingBindings *next;
+  };
+
+  template <class Action>
+  static void bindAncestors(const Frame *parent, const Frame &frame,
+                            const PendingBindings *pending, Action &action) {
+    if (!parent) {
+      if (pending)
+        bindAncestors(pending->parent, frame, pending->next, action);
+      else
+        action();
+      return;
+    }
+    // A new worker can reenter any ancestor pool through its creating image,
+    // including when the worker's own image has a different TLS slot.
+    FrameBinding binding(parent->pool->frameSlot_(), frame);
+    const PendingBindings other{parent->otherParent, pending};
+    bindAncestors(parent->parent, frame, other.parent ? &other : pending, action);
+  }
+
+  template <class Action>
+  static void withFrame(const Frame &frame, Action action) {
+    FrameBinding home(frame.pool->frameSlot_(), frame);
+    FrameBinding local(localFrame(), frame);
+    if (frame.parent) {
+      const PendingBindings other{frame.otherParent, nullptr};
+      bindAncestors(frame.parent, frame, other.parent ? &other : nullptr, action);
+      return;
+    }
+    action();
+  }
 
   struct Batch {
     const Frame &frame;
@@ -269,19 +314,20 @@ private:
   };
 
   static void runLane(Batch &batch, std::size_t lane) noexcept {
-    FrameBinding binding(batch.frame);
-    for (std::size_t i = lane; i < batch.items.size(); i += batch.stride) {
-      try {
-        batch.items[i].work(batch.items[i].instance);
-      } catch (...) {
-        auto error = std::current_exception();
-        std::lock_guard lock(batch.errorMutex);
-        if (i < batch.firstError) {
-          batch.firstError = i;
-          batch.failure.swap(error);
+    withFrame(batch.frame, [&] {
+      for (std::size_t i = lane; i < batch.items.size(); i += batch.stride) {
+        try {
+          batch.items[i].work(batch.items[i].instance);
+        } catch (...) {
+          auto error = std::current_exception();
+          std::lock_guard lock(batch.errorMutex);
+          if (i < batch.firstError) {
+            batch.firstError = i;
+            batch.failure.swap(error);
+          }
         }
       }
-    }
+    });
   }
 
   // One publication toggles all participating workers' bits. Each bit remains

@@ -13,6 +13,7 @@ struct FinalCppSourceGroup {
 };
 struct FinalCppSourceParts {
   std::string supportHeader, systemHeader, rootCppName, rootHeaderPath;
+  std::string dutDeclarations;
   std::vector<FinalCppSourceGroup> sourceGroups;
   std::string simulationMain, simulationConfig, portMap;
   uint64_t sourceCheckCount = 0;
