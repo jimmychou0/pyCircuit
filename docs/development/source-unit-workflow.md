@@ -213,6 +213,13 @@ verified layout has a single leaf covering the port. For a partial field it
 updates the corresponding slice. Work publishes the sampled value to the
 public port. Xfer commits the private state after system-wide checks.
 
+When an ordinary root output shares total GFIR computations with sample
+preparation, behavioral C++ evaluates the shared values in one graph. The
+output publishes the prepared four-state value at the usual point. This
+includes eligible child getters, Table lookups and committed FIFO views.
+Reads that depend on same-sample downstream-pop credit, conditional
+availability and potentially failing evaluation keep their existing schedule.
+
 Behavioral emission can forward a committed scalar field or a constant,
 in-range Table row from the private Module that owns the state. The compiler
 follows the uses of the original instance result, extends that private
