@@ -309,7 +309,7 @@ void emitClockWindow(raw_ostream &out, ArrayRef<std::string> inputs,
       drive(cycles[cycle]);
       root_->)cpp" << clock << R"cpp( = gfsim::wire<gfsim::Bits<1>>::known(gfsim::Bits<1>{high});
       if (cycle < end)
-        root_->pyc_use_window(cycle - start);
+        root_->pyc_use_window(cycle - start, high);
     }, [&](std::size_t index) {
       if ((index & 1u) && index / 2 < end)
         ++previewed;

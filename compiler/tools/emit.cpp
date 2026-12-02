@@ -150,6 +150,31 @@ LogicalResult emitStructuredCpp(ModuleOp package, StringRef format, StringRef cp
     if (failed(program))
       return failure();
   }
+  OwningOpRef<ModuleOp> uncompacted;
+  if (program->root.getKind() == "module" &&
+      llvm::any_of(program->definitions, [](const auto &definition) {
+        return definition.clocked && definition.clocked->rules.size() == 1 &&
+               definition.clocked->variables.size() >= 2;
+      })) {
+    uncompacted = package.clone();
+    if (acir::gfir::compactStructuredHistoryState(package, *program)) {
+      auto compacted = [&] {
+        ScopedDiagnosticHandler quiet(package.getContext(), [](Diagnostic &) {
+          return success();
+        });
+        return acir::gfir::analyzeStructured(package);
+      }();
+      if (succeeded(compacted)) {
+        program = std::move(compacted);
+      } else {
+        // The optional rewrite may exceed the structured analysis budget.
+        package = *uncompacted;
+        program = acir::gfir::analyzeStructured(package);
+        if (failed(program))
+          return failure();
+      }
+    }
+  }
   OwningOpRef<ModuleOp> unprojected;
   if (llvm::any_of(program->definitions, [](const auto &definition) {
         return !definition.clockedCalls.empty();

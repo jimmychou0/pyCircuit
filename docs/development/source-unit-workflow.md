@@ -82,8 +82,9 @@ legalized port names and declaration order as the root. Scalar carriers hold up 
 Table input borrows its owning gfsim wire for the duration of the call; the caller
 must keep it alive and stable. The native function checks the selected rows and
 publishes every result together on success. A false return preserves the caller's
-output object. For four-state inputs, the ordinary root `Work()` checks scalar
-masks and selects the existing four-state evaluation when needed. The emitter
+output object. The ordinary `Work()` also uses native evaluation for eligible scalar getters,
+including modules with a single result. If a required input or row contains X/Z,
+it uses the four-state evaluator. The emitter
 diagnoses roots whose result dataflow cannot use this entry.
 
 In the module graph, `ac.table.view` with `kind = "rotate"` reorders the
@@ -100,11 +101,23 @@ the previous state. The clock domain controls publication. A transition with
 X/Z uses the four-state path, and a fully known committed record can re-enter
 native storage after reset or another update.
 
+Behavioral emission also compacts a verified scalar delay line into this
+representation when one Rule owns the full shift, all writes share the same
+hold condition, and the delay states have the same initial value.
+The rewrite preserves the original computations, sampled state ownership and
+four-state selection. Use `pycircuit-opt --gfir-compact-history-state` to
+materialize the same logical Table in a closed GFIR file before hardware
+lowering. A short native history with a constant replacement row uses
+contiguous copies, while larger histories can use a cursor.
+
 ```mermaid
 flowchart LR
     G["Closed GFIR package"] --> V["Structured verification"]
     V --> N["Recover indexed Table writes when proven"]
-    N --> B["Behavioral C++ with gfsim"]
+    N --> D["Compact same-enable history when proven"]
+    D --> B["Behavioral C++ with gfsim"]
+    V -->|"Optional explicit history compaction"| D
+    D -->|"With pycircuit-opt"| H
     V --> H["Verified HWIR"]
     H --> C["Final C++ with gfsim"]
     H --> R["Verilog"]

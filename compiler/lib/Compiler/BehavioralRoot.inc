@@ -82,6 +82,38 @@ bool BehavioralEmitter::planFifoWindow(
   return true;
 }
 
+// Both phases of a replay row drive the same module arguments. Its generated
+// clock changes, but a low sample does not change a FIFO's head or occupancy.
+// Calls recorded by the preview read the same immutable row in both getters.
+llvm::BitVector pairedWindowOutputs(const gfir::StructuredDefinition &definition,
+                                    const llvm::BitVector &previewedCalls) {
+  auto module = definition.module;
+  auto *arguments = &module.getBody().front();
+  llvm::BitVector stable(definition.wires.size());
+  for (unsigned index : definition.order) {
+    if (index >= stable.size())
+      continue;
+    const auto &wire = definition.wires[index];
+    if (!isa<ac::BitsType>(wire.type) ||
+        (!definition.wireAvailability.empty() && !definition.wireAvailability[index].empty()) ||
+        !llvm::all_of(wire.dependencies, [&](unsigned dep) {
+          return dep < stable.size() && stable.test(dep);
+        }))
+      continue;
+    auto argument = dyn_cast<BlockArgument>(wire.endpoint.value);
+    auto *op = wire.endpoint.value.getDefiningOp();
+    if ((argument && argument.getOwner() == arguments) || previewedCalls.test(index) ||
+        (wire.fifoQuery && !definition.clocked->fifos[wire.fifoQuery->first].downstreamPop) ||
+        isTotalBitOperation(op) || isa_and_nonnull<ac::StructCreateOp, ac::StructGetOp>(op))
+      stable.set(index);
+  }
+  llvm::BitVector outputs(definition.outputs.size());
+  for (auto [index, output] : llvm::enumerate(definition.outputs))
+    if (!output.requiresPreparation && stable.test(output.wire))
+      outputs.set(index);
+  return outputs;
+}
+
 LogicalResult BehavioralEmitter::declareFifoReplay(
     raw_ostream &out, const gfir::StructuredDefinition &definition) {
   auto module = definition.module;
@@ -377,6 +409,15 @@ LogicalResult BehavioralEmitter::emitRoot(FinalCppSourceGroup &group, bool inlin
   const bool system = entry.getKind() == "system";
   const bool observes = hasObservations(definition);
   const bool hasBatches = configuresBatches.test(program.rootIndex);
+  llvm::BitVector pairedOutputs(definition.outputs.size());
+  if (hasFifoReplay(definition)) {
+    llvm::BitVector previewedCalls(definition.wires.size());
+    for (const auto &partition : fifoWindowPartitions)
+      for (unsigned wire : partition.results)
+        previewedCalls.set(wire);
+    pairedOutputs = pairedWindowOutputs(definition, previewedCalls);
+  }
+  const bool reuseOutputs = pairedOutputs.any();
   auto name = qualifiedName(root.getSymName(), root);
   if (failed(name))
     return failure();
@@ -409,7 +450,7 @@ LogicalResult BehavioralEmitter::emitRoot(FinalCppSourceGroup &group, bool inlin
   if (fifoWindowQueries)
     header << "  std::uint64_t pyc_fifo_window_limit(std::uint64_t limit) const noexcept {\n"
            << "    return pyc_body.fifoWindowLimit(limit);\n  }\n";
-  if (hasFifoReplay(definition))
+  if (hasFifoReplay(definition)) {
     header << "private:\n  friend class ::pyc_dut;\n"
            << "  std::uint64_t pyc_preview_window_limit(std::uint64_t limit) const noexcept {\n"
               "    return pyc_body.fifoWindowLimit<true>(limit);\n  }\n"
@@ -417,10 +458,18 @@ LogicalResult BehavioralEmitter::emitRoot(FinalCppSourceGroup &group, bool inlin
            << "::WindowInputs;\n"
            << "  std::size_t pyc_plan_window(std::size_t count, const void *source, void (*load)"
               "(pyc_window_inputs_type &, const void *, std::size_t), gfsim::WorkExecutor &executor) {\n"
-              "    return pyc_body.pyc_plan_window(count, source, load, executor);\n  }\n"
-              "  void pyc_use_window(std::size_t cycle) noexcept { pyc_body.pyc_use_window(cycle); }\n"
-              "  void pyc_clear_window() noexcept { pyc_body.pyc_clear_window(); }\n"
-              "public:\n";
+              "    return pyc_body.pyc_plan_window(count, source, load, executor);\n  }\n";
+    if (reuseOutputs)
+      header << "  bool pyc_reuse_low_outputs = false;\n";
+    header << "  void pyc_use_window(std::size_t cycle, bool" << (reuseOutputs ? " high" : "")
+           << ") noexcept {\n    pyc_body.pyc_use_window(cycle);\n";
+    if (reuseOutputs)
+      header << "    pyc_reuse_low_outputs = high;\n";
+    header << "  }\n  void pyc_clear_window() noexcept {\n    pyc_body.pyc_clear_window();\n";
+    if (reuseOutputs)
+      header << "    pyc_reuse_low_outputs = false;\n";
+    header << "  }\npublic:\n";
+  }
   if (definition.hasChecks())
     header << "  bool pyc_validate_checks(gfsim::SimFailureInfo &failure) const noexcept;\n";
   else
@@ -572,6 +621,9 @@ LogicalResult BehavioralEmitter::emitRoot(FinalCppSourceGroup &group, bool inlin
            << ", gfsim::ResetSemantics::" << (resetIfOne ? "IfOne" : "Strict") << ");\n";
 
   llvm::SmallDenseSet<unsigned> assigned;
+  const bool reuseAll = reuseOutputs && pairedOutputs.all();
+  if (reuseAll)
+    work << "    if (pyc_reuse_low_outputs) return;\n";
   for (auto [index, output] : llvm::enumerate(definition.outputs)) {
     if (wide.contains(output.port.port)) {
       if (assigned.insert(output.port.port).second)
@@ -597,6 +649,8 @@ LogicalResult BehavioralEmitter::emitRoot(FinalCppSourceGroup &group, bool inlin
     auto value = "pyc_body." + functionName(index) + '(' + join(actuals, ", ") + ')';
     usedOutputs[program.rootIndex].set(index);
     const auto &port = outputs[output.port.port];
+    if (!reuseAll && pairedOutputs.test(index))
+      work << "    if (!pyc_reuse_low_outputs)\n  ";
     if (isa<ac::TableType>(portType)) {
       work << "    " << port << " = " << value << ";\n";
     } else {

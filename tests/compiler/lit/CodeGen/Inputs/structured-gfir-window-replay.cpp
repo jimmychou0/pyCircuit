@@ -29,7 +29,7 @@ static bool equal(const Output &a, const Output &b) {
   return equal(a.ready, b.ready) && equal(a.valid, b.valid) &&
          equal(a.WindowInputs, b.WindowInputs) && equal(a.decoded, b.decoded) &&
          equal(a.monitorReady, b.monitorReady) && equal(a.monitorValid, b.monitorValid) &&
-         equal(a.monitorHead, b.monitorHead);
+         equal(a.monitorHead, b.monitorHead) && equal(a.hostRows, b.hostRows);
 }
 
 static constexpr unsigned cycles = 12;
@@ -83,6 +83,18 @@ static gfsim::SimWindowResult replay(pyc_dut &strict, pyc_dut &batched, const Sc
     require(equal(actual[6].valid, level(true)) &&
                 equal(actual[6].WindowInputs, rows[0].fifoWindowLimit),
             "wrong first mature token");
+    auto next = rows[0];
+    next.fifoWindowLimit = Byte::known(Bits<8>{123});
+    for (bool high : {false, true}) {
+      next.pyc_7079635f636c6b = level(high);
+      for (auto *dut : {&strict, &batched}) {
+        dut->drive(next);
+        require(dut->system().Step() == SimStepResult::Running,
+                "ordinary evaluation did not resume after replay");
+      }
+      require(equal(strict.sample(), batched.sample()),
+              "ordinary evaluation reused a replay sample");
+    }
   }
   return result;
 }

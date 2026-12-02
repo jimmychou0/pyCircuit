@@ -42,19 +42,6 @@ FourState<Out> slice(const FourState<In> &value, unsigned low) noexcept {
   }
 }
 
-template <unsigned... Width>
-auto concatenate(const FourState<Width> &...fields) noexcept {
-  constexpr unsigned total = (Width + ...);
-  if constexpr (sizeof...(Width) == 2 && total <= 64) {
-    return gfsim::concat(fields...);
-  } else {
-    auto result = FourState<total>::unknown();
-    unsigned low = total;
-    (result.assignSlice(low -= Width, fields), ...);
-    return result;
-  }
-}
-
 template <class T> const auto &pack(const wire<T> &value) noexcept {
   return value.packed();
 }
@@ -115,6 +102,23 @@ auto concatenateKnown(Scalar... fields) noexcept {
   unsigned low = total;
   (writeKnownBits<Width>(image, low -= Width, fields), ...);
   return FourState<total>::known(image);
+}
+
+template <unsigned... Width>
+auto concatenate(const FourState<Width> &...fields) noexcept {
+  constexpr unsigned total = (Width + ...);
+  if constexpr (sizeof...(Width) == 2 && total <= 64) {
+    return gfsim::concat(fields...);
+  } else {
+    if constexpr (total > 64 && ((Width <= 64) && ...)) {
+      if ((fields.isFullyKnown() && ...))
+        return concatenateKnown<Width...>(fields.value().value()...);
+    }
+    auto result = FourState<total>::unknown();
+    unsigned low = total;
+    (result.assignSlice(low -= Width, fields), ...);
+    return result;
+  }
 }
 
 template <unsigned Width>

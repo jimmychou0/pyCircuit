@@ -1364,6 +1364,14 @@ LogicalResult BehavioralEmitter::emitOutput(raw_ostream &out, unsigned index,
   } else if (output.requiresPreparation) {
     out << "    return " << preparedName(result) << ";\n}\n";
   } else {
+    if (!isClocked(definition) && !definition.hasChecks() &&
+        definition.inputAvailability.empty() &&
+        (definition.wireAvailability.empty() || definition.wireAvailability[output.wire].empty())) {
+      OutputGroup single;
+      single.inputs = output.inputs;
+      if (failed(emitKnownOutputGroup(out, definition, single, {output.wire})))
+        return failure();
+    }
     if (failed(emitWires(out, definition, {output.wire}, {}, false, nullptr,
                          isClocked(definition))))
       return failure();

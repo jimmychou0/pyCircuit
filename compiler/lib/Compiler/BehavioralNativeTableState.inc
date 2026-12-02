@@ -212,6 +212,13 @@ static std::optional<NativeHistoryEdit> matchNativeHistory(
         std::bit_width(*size - 1) > std::min(*ordinalWidth, *keyWidth) ||
         *keyWidth > 64)
       return std::nullopt;
+    // A small fixed replacement is cheaper as a contiguous copy. A cursor
+    // would maintain two copies and add addressing to every history read.
+    constexpr std::uint64_t smallHistoryBytes = 128;
+    const auto rowBits = std::bit_ceil(std::max<std::uint64_t>(8, leaf.width / *size));
+    if (isa_and_nonnull<ac::BitsConstantOp, ac::BitsConstant4Op>(index.getDefiningOp()) &&
+        *size <= smallHistoryBytes / (rowBits / 8))
+      return std::nullopt;
     return NativeHistoryEdit{static_cast<unsigned>(field), *rotation, index, replacement->value};
   }
   return std::nullopt;
