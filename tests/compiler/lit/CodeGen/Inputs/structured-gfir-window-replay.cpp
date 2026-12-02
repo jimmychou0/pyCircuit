@@ -27,7 +27,9 @@ template <class T> static bool equal(const T &left, const T &right) {
 
 static bool equal(const Output &a, const Output &b) {
   return equal(a.ready, b.ready) && equal(a.valid, b.valid) &&
-         equal(a.WindowInputs, b.WindowInputs) && equal(a.decoded, b.decoded);
+         equal(a.WindowInputs, b.WindowInputs) && equal(a.decoded, b.decoded) &&
+         equal(a.monitorReady, b.monitorReady) && equal(a.monitorValid, b.monitorValid) &&
+         equal(a.monitorHead, b.monitorHead);
 }
 
 static constexpr unsigned cycles = 12;
@@ -75,6 +77,9 @@ static gfsim::SimWindowResult replay(pyc_dut &strict, pyc_dut &batched, const Sc
                 batched.system().failureInfo().phase == SimFailurePhase::Evaluate,
             "wrong failure phase");
   } else {
+    require(equal(actual[2].monitorValid, level(true)) &&
+                equal(actual[2].monitorHead, rows[0].fifoWindowLimit),
+            "one-cycle monitor output was delayed by a longer actor window");
     require(equal(actual[6].valid, level(true)) &&
                 equal(actual[6].WindowInputs, rows[0].fifoWindowLimit),
             "wrong first mature token");
@@ -91,6 +96,7 @@ int main() {
       rows[i].offer = level(i % 5 != 4);
       rows[i].fifoWindowLimit = Byte::known(Bits<8>{i * 17 + 3});
       rows[i].take = level(i % 4 != 0);
+      rows[i].monitorTake = level(i % 3 == 0);
     }
 
     pyc_dut strict(1), batched(2);
@@ -113,6 +119,10 @@ int main() {
         gfsim::FourState<1>::highImpedance());
     const auto sendFault = replay(strict, batched, faulty, 3, SimStepResult::Failed);
     require(sendFault.previewedCycles == 1, "producer fault bypassed window acceptance");
+    faulty = rows;
+    faulty[1].monitorTake = decltype(faulty[1].monitorTake)::unknown();
+    const auto monitorFault = replay(strict, batched, faulty, 3, SimStepResult::Failed);
+    require(monitorFault.previewedCycles == 1, "monitor fault escaped its own active sample");
     replay(strict, batched, rows, 2 * cycles, SimStepResult::Running);
   } catch (const std::exception &error) {
     std::cerr << error.what() << '\n';

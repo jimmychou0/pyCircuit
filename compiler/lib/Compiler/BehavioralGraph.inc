@@ -602,6 +602,86 @@ FailureOr<bool> BehavioralEmitter::emitBitRegion(
   return true;
 }
 
+namespace {
+
+constexpr unsigned sharedCapture = std::numeric_limits<unsigned>::max() - 1;
+constexpr unsigned unusedCapture = sharedCapture + 1;
+
+struct RuleCaptureSchedule {
+  SmallVector<unsigned> owners;
+  SmallVector<std::optional<unsigned>> guards;
+};
+
+RuleCaptureSchedule scheduleRuleCaptures(const gfir::StructuredDefinition &definition,
+                                         ArrayRef<unsigned> outputs,
+                                         const llvm::BitVector &needed) {
+  if (!definition.clocked || !definition.availabilitySelects.empty())
+    return {};
+  const auto &clocked = *definition.clocked;
+  llvm::BitVector eligible(clocked.rules.size());
+  RuleCaptureSchedule plan;
+  plan.guards.resize(clocked.rules.size());
+  for (auto [index, rule] : llvm::enumerate(clocked.rules)) {
+    if (!hasInactiveRuleGate(clocked, rule) || !rule.requirements.empty() ||
+        !rule.guardCaptures.empty())
+      continue;
+    eligible.set(index);
+    auto operation = rule.operation;
+    auto &body = operation.getBody().front();
+    if (!rule.sampled || body.empty())
+      continue;
+    auto guard = dyn_cast<gfir::GuardOp>(body.front());
+    if (!guard)
+      continue;
+    auto argument = dyn_cast<BlockArgument>(guard.getPredicate());
+    if (!argument || argument.getOwner() != &body)
+      continue;
+    auto actual = operation.getCaptures()[argument.getArgNumber()];
+    auto found = definition.valueWires.find(actual);
+    if (found != definition.valueWires.end() && found->second.size() == 1)
+      plan.guards[index] = found->second.front();
+  }
+  if (eligible.none())
+    return {};
+
+  const unsigned wireCount = definition.wires.size();
+  plan.owners.assign(needed.size(), unusedCapture);
+  for (unsigned output : outputs)
+    plan.owners[output] = sharedCapture;
+  for (unsigned index : llvm::reverse(definition.order)) {
+    if (!needed.test(index))
+      continue;
+    unsigned owner = plan.owners[index];
+    if (index < wireCount) {
+      const auto &wire = definition.wires[index];
+      // Only sink total bit computations. Potential failures and resource,
+      // call and availability reads retain their original schedule.
+      if (!isTotalBitOperation(wire.endpoint.value.getDefiningOp()) ||
+          wire.call || wire.ruleResult || wire.fifoQuery || wire.memory || wire.state)
+        owner = plan.owners[index] = sharedCapture;
+    }
+    std::optional<unsigned> guard;
+    if (index >= wireCount && index < definition.firstClockedCallNode() &&
+        eligible.test(index - wireCount)) {
+      owner = index - wireCount;
+      guard = plan.guards[owner];
+    }
+    for (unsigned input : definition.dependencies(index)) {
+      if (!needed.test(input))
+        continue;
+      unsigned consumer = guard == input ? sharedCapture : owner;
+      auto &previous = plan.owners[input];
+      if (previous == unusedCapture)
+        previous = consumer;
+      else if (previous != consumer)
+        previous = sharedCapture;
+    }
+  }
+  return plan;
+}
+
+} // namespace
+
 LogicalResult BehavioralEmitter::emitWires(
     raw_ostream &out, const gfir::StructuredDefinition &definition,
     ArrayRef<unsigned> outputs, StringRef instancePrefix, bool groupSelects,
@@ -626,6 +706,10 @@ LogicalResult BehavioralEmitter::emitWires(
     }
     return false;
   });
+  auto ruleCaptures = preparingModule && !groupSelects
+                          ? scheduleRuleCaptures(definition, outputs, needed)
+                          : RuleCaptureSchedule{};
+  SmallVector<std::string> deferredBodies(ruleCaptures.guards.size());
   SelectSchedule selectSchedule;
   if (groupSelects)
     selectSchedule = planSelects(definition, needed);
@@ -702,7 +786,10 @@ LogicalResult BehavioralEmitter::emitWires(
     if (index >= definition.wires.size()) {
       if (schedule)
         schedule->push_back({index, std::nullopt});
-      if (failed(emitGrant(out, definition, index, instancePrefix)))
+      const unsigned rule = index - definition.wires.size();
+      StringRef body = ruleCaptures.owners.empty() ? StringRef{} : deferredBodies[rule];
+      auto guard = body.empty() ? std::nullopt : ruleCaptures.guards[rule];
+      if (failed(emitGrant(out, definition, index, instancePrefix, body, guard)))
         return failure();
       emitted.set(index);
       continue;
@@ -710,6 +797,15 @@ LogicalResult BehavioralEmitter::emitWires(
     const auto &wire = definition.wires[index];
     if (isa<BlockArgument>(wire.endpoint.value))
       continue;
+    if (!ruleCaptures.owners.empty() && ruleCaptures.owners[index] < sharedCapture) {
+      auto value = expression(wire, definition, instancePrefix);
+      if (failed(value))
+        return failure();
+      llvm::raw_string_ostream body(deferredBodies[ruleCaptures.owners[index]]);
+      body << "      const auto " << wireName(index) << " = " << *value << ";\n";
+      emitted.set(index);
+      continue;
+    }
     if (windowReads) {
       auto read = windowReads->find(index);
       if (read != windowReads->end()) {

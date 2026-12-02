@@ -189,7 +189,7 @@ LogicalResult BehavioralEmitter::emitFifoReplay(raw_ostream &out, unsigned index
       << "::pyc_plan_window(std::size_t requested, const void *source, WindowLoader load,"
          " gfsim::WorkExecutor &executor) {\n"
          "  pyc_clear_window();\n"
-         "  const auto count = fifoWindowLimit(requested);\n"
+         "  const auto count = fifoWindowLimit<true>(requested);\n"
          "  if (!count) return 0;\n"
          "  try {\n"
          "    pyc_window_inputs.resize(count);\n"
@@ -411,6 +411,8 @@ LogicalResult BehavioralEmitter::emitRoot(FinalCppSourceGroup &group, bool inlin
            << "    return pyc_body.fifoWindowLimit(limit);\n  }\n";
   if (hasFifoReplay(definition))
     header << "private:\n  friend class ::pyc_dut;\n"
+           << "  std::uint64_t pyc_preview_window_limit(std::uint64_t limit) const noexcept {\n"
+              "    return pyc_body.fifoWindowLimit<true>(limit);\n  }\n"
            << "  using pyc_window_inputs_type = " << moduleName(program.rootIndex)
            << "::WindowInputs;\n"
            << "  std::size_t pyc_plan_window(std::size_t count, const void *source, void (*load)"

@@ -138,6 +138,13 @@ bool needsDomain(const gfir::StructuredClocked &clocked) {
       [](const gfir::StructuredRule &rule) { return rule.sampled; });
 }
 
+bool hasInactiveRuleGate(const gfir::StructuredClocked &clocked,
+                         const gfir::StructuredRule &rule) {
+  return needsDomain(clocked) && rule.resultUses.empty() &&
+         !rule.readsByteMemory && rule.assertions.empty() &&
+         rule.observations.empty();
+}
+
 constexpr StringLiteral activeSample =
     "pyc_sample.rising && !pyc_sample.resetActive && "
     "pyc_sample.fault == gfsim::SampledClockFault::None";
@@ -877,7 +884,9 @@ private:
                                     const gfir::StructuredFifo &fifo,
                                     std::optional<unsigned> rule = {}, bool ownPop = false);
   LogicalResult emitGrant(raw_ostream &out, const gfir::StructuredDefinition &definition,
-                          unsigned grant, StringRef instancePrefix);
+                          unsigned grant, StringRef instancePrefix,
+                          StringRef deferredCaptures = {},
+                          std::optional<unsigned> leadingGuard = std::nullopt);
   FailureOr<SmallVector<std::string>>
   captureExpressions(const gfir::StructuredDefinition &definition,
                      const gfir::StructuredRule &rule);
@@ -1233,11 +1242,30 @@ LogicalResult BehavioralEmitter::declareModule(raw_ostream &out, unsigned index)
   if (definition.clocked && failed(declareClocked(out, definition)))
     return failure();
   if (index == program.rootIndex && fifoWindowQueries) {
-    out << "  std::uint64_t fifoWindowLimit(std::uint64_t limit) const noexcept {\n";
-    for (const auto &fifo : definition.clocked->fifos) {
+    const auto &fifos = definition.clocked->fifos;
+    SmallVector<unsigned> previewRoots;
+    for (const auto &part : fifoWindowPartitions) {
+      previewRoots.append(part.results);
+      for (unsigned fifo : part.consumers) {
+        auto endpoint = fifos[fifo].rawOutput;
+        previewRoots.append(definition.valueWires.find(endpoint.getInputs().front())->second);
+      }
+    }
+    llvm::BitVector readFifos(fifos.size());
+    const auto previewWires = wireClosure(definition, previewRoots);
+    for (unsigned wire : previewWires.set_bits())
+      if (const auto &query = definition.wires[wire].fifoQuery)
+        readFifos.set(query->first);
+    out << "  template<bool PreviewOnly = false>\n"
+           "  std::uint64_t fifoWindowLimit(std::uint64_t limit) const noexcept {\n";
+    for (const auto &[index, fifo] : llvm::enumerate(fifos)) {
       auto member = instanceName(fifo.instance);
       if (failed(member))
         return failure();
+      // The coordinator still executes every FIFO. Only FIFO views read by a
+      // preview can require its workers to join early.
+      if (!readFifos.test(index) && !fifoWindowPartitions.empty())
+        out << "    if constexpr (!PreviewOnly)\n  ";
       out << "    limit = " << *member << ".windowLimit(limit);\n";
     }
     out << "    return limit;\n  }\n";

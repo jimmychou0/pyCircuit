@@ -294,7 +294,7 @@ void emitClockWindow(raw_ostream &out, ArrayRef<std::string> inputs,
       if (!high && canPlan && cycle >= end) {
         root_->pyc_clear_window();
         start = end = cycle;
-        const auto limit = root_->pyc_fifo_window_limit(
+        const auto limit = root_->pyc_preview_window_limit(
             std::min<std::uint64_t>(maxWindow, cycles.size() - cycle));
         std::size_t length = 0;
         while (length < limit) {
