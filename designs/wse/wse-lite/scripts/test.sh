@@ -4,7 +4,6 @@ cd "$(dirname "$0")/.."
 root="$(cd ../../.. && pwd)"
 bash scripts/build.sh
 python3 scripts/verify.py
-python3 scripts/verify_noc.py
 
 # Standalone Link timing check, independent of the node programs.
 out="${WSE_BUILD_DIR:-$root/.pycircuit_out/wse-lite-link}"

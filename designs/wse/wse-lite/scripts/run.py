@@ -1,4 +1,4 @@
-"""Run WSE-Lite core programs or replay timed NoC transfers from JSON."""
+"""Load core programs or Tile transfer requests into the WSE-Lite 3×3 mesh."""
 
 import argparse
 import json
@@ -6,9 +6,9 @@ import subprocess
 from itertools import zip_longest
 from pathlib import Path
 
-from noc import replay
-
-BIN = Path(__file__).resolve().parents[1] / ".pycircuit_out/mesh"
+ROOT = Path(__file__).resolve().parents[1]
+TILE_BYTES = 1024
+SRAM_BYTES = 100 * 1024 * 1024
 # One JSON object per model/isa.py Instruction.
 OPS = {
     "HALT": (0, ()),
@@ -31,7 +31,7 @@ LIMITS = {
     "x": 3,
     "y": 3,
     "addr": 1 << 27,
-    "length": 1025,
+    "length": TILE_BYTES + 1,
     "src": 1 << 27,
     "counter": 4,
     "spr": 4,
@@ -113,16 +113,113 @@ def state(line):
     }
 
 
+# ndf: implements=WSE-SPEC-008
+def tile_programs(doc):
+    """Project physical endpoints onto the upper-left 3×3 window."""
+    topo = doc.get("topology")
+    if (
+        not isinstance(topo, dict)
+        or topo.get("core_numbering") != "row_major_zero_based"
+    ):
+        raise ValueError("expected row-major physical core numbers")
+    rows, cols = topo.get("rows"), topo.get("cols")
+    if any(type(n) is not int or n < 1 for n in (rows, cols)):
+        raise ValueError("expected positive topology rows and cols")
+    requests = doc["transfers"]
+    if not isinstance(requests, list) or not requests:
+        raise ValueError("expected a nonempty transfers array")
+
+    def node(core):
+        if type(core) is not int or not 0 <= core < rows * cols:
+            raise ValueError(f"invalid physical core {core}")
+        y, x = divmod(core, cols)
+        return 3 * y + x if x < 3 and y < 3 else None
+
+    programs = [[] for _ in range(9)]
+    incoming = [0] * 9
+    selected, skipped = [], []
+    seen = set()
+    for req in requests:
+        name = req.get("ir_id") if isinstance(req, dict) else None
+        if not isinstance(name, str) or not name or name in seen:
+            raise ValueError("each transfer needs a unique ir_id")
+        seen.add(name)
+        src, dst = node(req.get("src_core")), node(req.get("dst_core"))
+        size = req.get("payload_bytes")
+        start = req.get("start_cycle")
+        if type(size) is not int or size < 1 or type(start) is not int or start < 0:
+            raise ValueError(f"{name}: invalid payload_bytes or start_cycle")
+        source, addr = req.get("src_offset_bytes"), req.get("dst_offset_bytes")
+        if any(
+            type(a) is not int or a < 0 or a + size > SRAM_BYTES or a % 4
+            for a in (source, addr)
+        ):
+            raise ValueError(f"{name}: expected aligned ranges in local SRAM")
+        if src is None or dst is None:
+            skipped.append(name)
+            continue
+
+        count = (size + TILE_BYTES - 1) // TILE_BYTES
+        if len(programs[src]) + count >= LIMITS["target"]:
+            raise ValueError(f"{name}: core {src} program would exceed 32 instructions")
+        for offset in range(0, size, TILE_BYTES):
+            programs[src].append(
+                {
+                    "op": "WRITE_NOTIFY",
+                    "src": source + offset,
+                    "addr": addr + offset,
+                    "x": dst % 3,
+                    "y": dst // 3,
+                    "length": min(TILE_BYTES, size - offset),
+                    "counter": 0,
+                }
+            )
+        incoming[dst] += count
+        selected.append(
+            {
+                "ir_id": name,
+                "src_node": src,
+                "dst_node": dst,
+                "tile_count": count,
+                "start_cycle": start,
+            }
+        )
+
+    if not selected:
+        raise ValueError("no transfer has both endpoints in the 3×3 mesh")
+    # The host stops at all-HALT. Wait for every local writeback before halting.
+    for code, total in zip(programs, incoming, strict=True):
+        if total:
+            code.extend(
+                [
+                    {"op": "MOV", "reg": 0, "imm": total},
+                    {"op": "SUBSCRIBE", "reg": 0, "counter": 0, "spr": 0},
+                    {"op": "WAIT", "spr": 0},
+                ]
+            )
+        code.append({"op": "HALT"})
+    return {str(i): code for i, code in enumerate(programs)}, {
+        "transfers": selected,
+        "skipped": skipped,
+        "start_cycle_applied": False,
+    }
+
+
 # ndf: implements=WSE-SPEC-006
 def run(path, sim, limit):
-    if not 1 <= limit < 1 << 32:
-        raise ValueError("invalid cycle limit")
     doc = json.loads(path.read_text())
-    if isinstance(doc, dict) and "transfers" in doc:
-        return replay(doc, sim or BIN / "wse-noc", limit)
-    if not isinstance(doc, dict) or doc.keys() != {"cores"}:
-        raise ValueError("expected a cores object")
-    cores = doc["cores"]
+    info = {}
+    if isinstance(doc, dict) and doc.keys() == {"cores"}:
+        cores = doc["cores"]
+    elif (
+        isinstance(doc, dict)
+        and doc.get("schema_version") == "noc-tile-example/0.1"
+        and "transfers" in doc
+        and "cores" not in doc
+    ):
+        cores, info = tile_programs(doc)
+    else:
+        raise ValueError("expected cores or noc-tile-example/0.1 transfers")
     # Older 2×2 programs occupy the upper-left square, preserving coordinates.
     if (
         not isinstance(cores, dict)
@@ -131,15 +228,20 @@ def run(path, sim, limit):
     ):
         raise ValueError("supply cores 0..8, 0..3 or 0..1")
     nodes = (0, 1, 3, 4) if len(cores) == 4 else range(len(cores))
+    if not 1 <= limit < 1 << 32:
+        raise ValueError("invalid cycle limit")
     halt = word({"op": "HALT"}, 1)
     streams = [()] * 9
     for core, node in enumerate(nodes):
         streams[node] = program(core, cores[str(core)], len(cores) == 2)
     rows = list(zip_longest(*streams, fillvalue=halt))
     data = f"{len(rows)} {limit}\n" + "".join(" ".join(row) + "\n" for row in rows)
-    output = subprocess.check_output([sim or BIN / "wse-mesh"], input=data, text=True)
-    cycles, *states = output.splitlines()
+    result = subprocess.run([sim], input=data, text=True, stdout=subprocess.PIPE)
+    if result.returncode:
+        raise SystemExit(1)
+    cycles, *states = result.stdout.splitlines()
     return {
+        **info,
         "load_cycles": len(rows),
         "execution_cycles": int(cycles),
         "cores": {str(i): state(states[n]) for i, n in enumerate(nodes)},
@@ -149,13 +251,13 @@ def run(path, sim, limit):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("program", type=Path)
-    parser.add_argument("--sim", type=Path)
+    parser.add_argument(
+        "--sim", type=Path, default=ROOT / ".pycircuit_out/mesh/wse-mesh"
+    )
     parser.add_argument("--max-cycles", type=int, default=10000)
     options = parser.parse_args()
     try:
         result = run(options.program, options.sim, options.max_cycles)
         print(json.dumps(result, indent=2))
-    except subprocess.CalledProcessError as error:
-        raise SystemExit(1) from error
     except (ValueError, OSError) as error:
         parser.error(str(error))

@@ -2,38 +2,22 @@
 
 以下命令均在 `designs/wse/wse-lite` 目录中运行。首次运行前按[构建说明](../README.md#快速运行)构建仿真器。
 
-## 回放 NoC 调度
-
-将调度工具的 `noc-tile-example/0.1` 文件直接交给入口。更换调度只需更换 JSON。
+## 检查 Tile 传输输入
 
 ```bash
-python3 scripts/run.py /path/to/tile-noc-example/sim_config.json > result.json
+python3 scripts/run.py /path/to/tile-noc-example/sim_config.json
 ```
 
-[`noc.py`](../scripts/noc.py) 校验配置并把物理端点和发流参数传给 `wse-noc`。
-[`noc.cpp`](../scripts/noc.cpp) 按 `rows × cols` 连接同一份已编译的 [pyCircuit 路由节点](../model/flit.py)，
-驱动注入口并观测输出。该路径不执行核指令或 `.pto`，不访问 Tile 内容。
+入口直接读取 `noc-tile-example/0.1` 的 `transfers`。按 `topology.cols` 从行优先物理编号
+`src_core`、`dst_core` 还原坐标。只执行两端均落在左上角 3×3 范围内的请求，沿用现有 Mesh 的 XY 路由。
+结果的 `transfers` 列出选中的 `ir_id`、本地节点号、Tile 数和原始起始拍，`skipped` 列出范围外的请求 ID。
 
-| 输入 | 解释 |
-| --- | --- |
-| `topology` | 行优先编号，XY 先横后纵，每个维度按双向环最短路转发，等距取正向。禁用端点只中转。 |
-| `injection` | 复位释放为第 0 拍，绝对起始拍。每次传输一个包，VC 0，32 B/flit，无额外头尾和返回流。 |
-| `ir_id`、`src_core`、`dst_core` | 每条请求有唯一标识，直接使用物理端点。逻辑核号及映射表用于核对。 |
-| `start_cycle`、`flit_count`、`flit_interval_cycles` | 首片最早发起拍、实际片数、相邻两片最小间隔。被拒时保持该片，下一拍重试。下次发起从实际接受拍起算。 |
-| `payload_bytes`、`expected_route` | 可选校验值。字节数应与片数一致。仿真后逐条核对首片实际路径，失配时命令失败。 |
-| `wave_id`、`flow_id`、`ir_file`、地址偏移 | 用于追溯来源，不建立波间屏障、数据依赖或额外传输。 |
+例如，6 列输入的 P0 → P6 对应 Mesh 节点 0 → 3。3200 B 会拆成 1024、1024、1024、128 B 四次
+`WRITE_NOTIFY`，从 `src_offset_bytes` 和 `dst_offset_bytes` 开始逐块递增地址。
+每核按输入顺序发送，接收端等 C0 达到本核应收的 Tile 总数后停机。生成的程序同样受每核 32 条指令限制。
 
-例如，P0 到 P6 在 6×6 上只需一跳。若从第 1000 拍起每拍请求一片，共 100 片，且没有竞争，
-则 `first_inject_cycle=1000`、`last_inject_cycle=1099`、`last_receive_cycle=1100`。
-每条结果还包括 `actual_route`、`injected_flits`、`received_flits` 和 `backpressure_cycles`。
-背压只统计已经向路由器提出请求却未获接受的拍数。不同源可能同时等待，不能将这些拍数相加当作总耗时。
-整批的 `execution_cycles` 包含起始空闲时间，等于最后接收拍号加一。
-若在 `--max-cycles`（默认 10000）内未收齐，命令失败。
-
-当前[模型假设](spec.md#WSE-SPEC-008)包括每跳一拍、每个方向两项 FIFO、每个输出每拍一片、
-环上保留空位、符合条件的输入轮询、目的端始终可接收。
-接收时间只代表到达目的端口，未计入 SRAM 写回、通知或后续计算。
-比较调度时应同时看关键请求的到达拍和整批耗时。
+该入口只检查 Tile 输入和写回计数。大小来自 `payload_bytes`，无需读取 `.pto`、flit 参数或预期路径。
+`start_cycle_applied` 为 `false`，`execution_cycles` 仅表示生成的核程序执行拍数，不能用来比较原调度。
 
 ## 运行九核示例
 

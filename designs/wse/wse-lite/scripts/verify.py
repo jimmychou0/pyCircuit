@@ -119,6 +119,39 @@ def verify_mesh():
     check_core(result, 1, 8, [8] + [0] * 7, [0] * 4)
 
 
+# ndf: verifies=WSE-VER-005
+def verify_tile_input():
+    transfer = {
+        "ir_id": "inside",
+        "src_core": 6,
+        "dst_core": 7,
+        "src_offset_bytes": 0,
+        "dst_offset_bytes": 2048,
+        "payload_bytes": 1028,
+        "start_cycle": 5,
+    }
+    # P3 is at (3, 0), outside the mesh. P6 and P7 are at (0, 1) and (1, 1).
+    outside = {**transfer, "ir_id": "outside", "src_core": 3}
+    result = run(
+        {
+            "schema_version": "noc-tile-example/0.1",
+            "topology": {
+                "rows": 6,
+                "cols": 6,
+                "core_numbering": "row_major_zero_based",
+            },
+            "transfers": [transfer, outside],
+        }
+    )
+    assert result["skipped"] == ["outside"], result
+    (sent,) = result["transfers"]
+    assert sent["ir_id"] == "inside" and sent["start_cycle"] == 5, sent
+    assert (sent["src_node"], sent["dst_node"], sent["tile_count"]) == (3, 4, 2), sent
+    for node in range(9):
+        counts = result["cores"][str(node)]["counts"]
+        assert counts == [2 if node == 4 else 0, 0, 0, 0], (node, counts)
+
+
 # ndf: verifies=WSE-VER-002,WSE-VER-003
 def verify_programs():
     example = ROOT / "workloads/copy.json"
@@ -158,8 +191,10 @@ def verify_programs():
     unreachable["cores"]["1"][0]["imm"] = 3
     run(unreachable, timeout=True)
     verify_mesh()
+    verify_tile_input()
     print(
-        "PASS: copy, reverse WAIT_ANY, arithmetic/control, WAIT timeout, four hops, center contention, shared link and variable-length SRAM transfers"
+        "PASS: copy, reverse WAIT_ANY, arithmetic/control, WAIT timeout, four hops, "
+        "center contention, shared link, variable-length SRAM transfers and NoC Tile input"
     )
 
 
