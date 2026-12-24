@@ -7,7 +7,7 @@ owner: wse-lite
 
 <!-- markdownlint-disable MD022 -->
 
-# WSE-Lite 3×3 Mesh 规格
+# WSE-Lite 核程序与 NoC 回放规格
 
 ## 目标 {#WSE-INTENT-001}
 <!-- ndf: kind=requirement modality=must refinement=L0 domain=behavior status=draft -->
@@ -117,3 +117,32 @@ WRITE_NOTIFY 必须指定目的坐标 x、y。数据源 `reg` 和 `src` 二选�
 中心核 4 的四个邻居同时向它发送 Tile 时，等待 C0 达到 4 后须能读回全部四个值。
 核 0 和核 1 共用链路向核 4 连续发送共八个 Tile 时，逐块读回数据和最终计数必须正确。
 [独立链路检查](../scripts/bench.py) 连续发送 64、65、1024、64 B，必须在第 0、1、3、19 拍分别接受。
+
+## 调度回放 {#WSE-INTENT-003}
+<!-- ndf: kind=requirement modality=must refinement=L0 domain=behavior status=draft -->
+
+使用者必须 (MUST) 能在同一份已编译的 NoC 模型上比较多份定时发流计划，观察逐笔注入、背压和送达时间。
+
+## 定时发流 {#WSE-REQ-003}
+<!-- ndf: kind=requirement modality=must refinement=L1 domain=behavior status=draft refines=WSE-INTENT-003 -->
+
+[运行入口](../scripts/run.py) 必须 (MUST) 直接读取 `noc-tile-example/0.1` 的 `transfers`。
+每条记录仅发起一次。每源每拍最多请求一个 flit，按下一次可发拍选择，同拍按输入次序。
+第 0 拍为复位释放拍。按绝对最早拍发起，未接受时保持原片，接受后从该拍起计间隔。
+波次不隐含同步。物理端点、起始拍、片数及间隔直接取自输入。
+
+## 环形 NoC 的 flit 转发 {#WSE-SPEC-008}
+<!-- ndf: kind=requirement modality=must refinement=L2 domain=behavior status=draft refines=WSE-REQ-003 -->
+
+[Station](../model/flit.py) 必须 (MUST) 按物理目的坐标先 X 后 Y 沿双向环走最短路，等距取正向。
+端点按行编号，禁用端点可转发。每个方向入口有两项 FIFO，接收后下一拍可读。每输出每拍至多接受一片。
+若同向的上、下游 FIFO 均非空，下游剩余空位只允许直行使用，使环上保留空位。
+各输出在可发送的输入中独立轮询，首次从本地、北、东、南、西依次选择，成功后从获选输入的下一项开始。
+本地接收始终就绪。首片路径从实际输出端口观测。全部请求按序收齐且网络排空才算完成。
+
+## 调度回放验收 {#WSE-VER-005}
+<!-- ndf: kind=verification modality=must refinement=L3 domain=verification status=draft verifies=WSE-REQ-003,WSE-SPEC-008 -->
+
+[回放检查](../scripts/verify_noc.py) 必须 (MUST) 覆盖跨边界一跳、等距选路、禁用端点中转和同一行六源同时发送。
+无竞争时收尾拍等于末片注入拍加跳数。三条流共用一条链路时须出现背压，末片注入时间须符合实际接受间隔，
+接收完成时间不得早于单链路容量下界。逐笔核对实际路径和收发片数。

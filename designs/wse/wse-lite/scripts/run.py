@@ -1,4 +1,4 @@
-"""Load a 3×3 mesh or a smaller program into one WSE-Lite simulator."""
+"""Run WSE-Lite core programs or replay timed NoC transfers from JSON."""
 
 import argparse
 import json
@@ -6,7 +6,9 @@ import subprocess
 from itertools import zip_longest
 from pathlib import Path
 
-ROOT = Path(__file__).resolve().parents[1]
+from noc import replay
+
+BIN = Path(__file__).resolve().parents[1] / ".pycircuit_out/mesh"
 # One JSON object per model/isa.py Instruction.
 OPS = {
     "HALT": (0, ()),
@@ -113,7 +115,11 @@ def state(line):
 
 # ndf: implements=WSE-SPEC-006
 def run(path, sim, limit):
+    if not 1 <= limit < 1 << 32:
+        raise ValueError("invalid cycle limit")
     doc = json.loads(path.read_text())
+    if isinstance(doc, dict) and "transfers" in doc:
+        return replay(doc, sim or BIN / "wse-noc", limit)
     if not isinstance(doc, dict) or doc.keys() != {"cores"}:
         raise ValueError("expected a cores object")
     cores = doc["cores"]
@@ -125,18 +131,14 @@ def run(path, sim, limit):
     ):
         raise ValueError("supply cores 0..8, 0..3 or 0..1")
     nodes = (0, 1, 3, 4) if len(cores) == 4 else range(len(cores))
-    if not 1 <= limit < 1 << 32:
-        raise ValueError("invalid cycle limit")
     halt = word({"op": "HALT"}, 1)
     streams = [()] * 9
     for core, node in enumerate(nodes):
         streams[node] = program(core, cores[str(core)], len(cores) == 2)
     rows = list(zip_longest(*streams, fillvalue=halt))
     data = f"{len(rows)} {limit}\n" + "".join(" ".join(row) + "\n" for row in rows)
-    result = subprocess.run([sim], input=data, text=True, stdout=subprocess.PIPE)
-    if result.returncode:
-        raise SystemExit(1)
-    cycles, *states = result.stdout.splitlines()
+    output = subprocess.check_output([sim or BIN / "wse-mesh"], input=data, text=True)
+    cycles, *states = output.splitlines()
     return {
         "load_cycles": len(rows),
         "execution_cycles": int(cycles),
@@ -147,13 +149,13 @@ def run(path, sim, limit):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("program", type=Path)
-    parser.add_argument(
-        "--sim", type=Path, default=ROOT / ".pycircuit_out/mesh/wse-mesh"
-    )
+    parser.add_argument("--sim", type=Path)
     parser.add_argument("--max-cycles", type=int, default=10000)
     options = parser.parse_args()
     try:
         result = run(options.program, options.sim, options.max_cycles)
         print(json.dumps(result, indent=2))
+    except subprocess.CalledProcessError as error:
+        raise SystemExit(1) from error
     except (ValueError, OSError) as error:
         parser.error(str(error))

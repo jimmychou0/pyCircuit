@@ -14,11 +14,22 @@ for name in isa router node mesh; do
   units+=("$out/$name")
   imports+=(-I "$out/$name")
 done
-"$compiler" link "${units[@]}" --top wse.model.mesh.Mesh --target gfir \
-  -o "$out/gfir" --replace
-"$sdk/bin/pycircuit-emit" "$out/gfir/design.gfir.mlir" --input-stage gfir --target cpp > "$out/cpp.json"
-python3 "$root/../../../tests/compiler/lit/CodeGen/Inputs/unpack_bundle.py" "$out/cpp.json" "$out/cpp"
+
+emit() {
+  local prefix=$1 top=$2
+  shift 2
+  "$compiler" link "$@" --top "$top" --target gfir -o "$out/${prefix}gfir" --replace
+  "$sdk/bin/pycircuit-emit" "$out/${prefix}gfir/design.gfir.mlir" --input-stage gfir \
+    --target cpp > "$out/${prefix}cpp.json"
+  python3 "$root/../../../tests/compiler/lit/CodeGen/Inputs/unpack_bundle.py" \
+    "$out/${prefix}cpp.json" "$out/${prefix}cpp"
+}
+
+emit "" wse.model.mesh.Mesh "${units[@]}"
+"$compiler" compile -c "$root/model/flit.py" --source-root "$root" --package-prefix wse \
+  -o "$out/flit" --replace
+emit noc- wse.model.flit.Station "$out/flit"
 
 cmake -S "$root/scripts" -B "$out" -G Ninja -DCMAKE_BUILD_TYPE=Release \
   -Dpycircuit_DIR="$sdk/share/pycircuit/cmake"
-cmake --build "$out" --target wse-mesh --parallel "${CMAKE_BUILD_PARALLEL_LEVEL:-4}"
+cmake --build "$out" --target wse-mesh wse-noc --parallel "${CMAKE_BUILD_PARALLEL_LEVEL:-4}"

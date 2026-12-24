@@ -1,4 +1,9 @@
-# WSE-Lite 3×3 Mesh
+# WSE-Lite 核程序与 NoC 回放
+
+[`scripts/run.py`](scripts/run.py) 按 JSON 内容选择仿真器。`cores` 运行下面的九核程序，
+`transfers` 直接[回放编译调度给出的 flit 请求](docs/usage.md#回放-noc-调度)，只需一份 `sim_config.json`。
+
+## 3×3 Mesh
 
 [Mesh](model/mesh.py) 连接九个自主取指的 [Node](model/node.py)。每个节点有独立的 [Router](model/router.py)，核等待或停机时仍可转发 Tile。
 节点编号为 `3 * y + x`，水平方向为 X，竖直方向为 Y。每条单向 Link 的带宽为 64 B/cycle，每核有 100 MiB 同步 SRAM，行宽为 1024 B。
@@ -36,7 +41,8 @@ python3 scripts/run.py workloads/copy.json
 python3 scripts/run.py workloads/mesh.json
 ```
 
-仿真器为九个节点共分配 900 MiB SRAM。两份 JSON 共用同一仿真器。修改 JSON 后可直接重新运行。
+构建同时生成 `wse-mesh` 和 `wse-noc`，更换 JSON 不用重新编译。
+上面两份核程序均使用 `wse-mesh`，为九个节点共分配 900 MiB SRAM。
 九核示例中，核 0、3、6 向核 8 发送五个 Tile。核 8 等到 C1 达到 5 后读回数据，R1、R2 分别为 42 和 99。
 
 ## 验证
@@ -46,6 +52,7 @@ python3 scripts/run.py workloads/mesh.json
 ```bash
 # 检查运行时负载，需要先执行 scripts/build.sh
 python3 scripts/verify.py
+python3 scripts/verify_noc.py
 
 # 构建并运行 JSON 负载回归和独立 Link 时序检查
 bash scripts/test.sh
