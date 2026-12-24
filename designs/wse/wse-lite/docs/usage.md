@@ -2,6 +2,23 @@
 
 以下命令均在 `designs/wse/wse-lite` 目录中运行。首次运行前按[构建说明](../README.md#快速运行)构建仿真器。
 
+## 检查 Tile 传输输入
+
+```bash
+python3 scripts/run.py /path/to/tile-noc-example/sim_config.json
+```
+
+入口直接读取 `noc-tile-example/0.1` 的 `transfers`。按 `topology.cols` 从行优先物理编号
+`src_core`、`dst_core` 还原坐标。只执行两端均落在左上角 3×3 范围内的请求，沿用现有 Mesh 的 XY 路由。
+结果的 `transfers` 列出选中的 `ir_id`、本地节点号、Tile 数和原始起始拍，`skipped` 列出范围外的请求 ID。
+
+例如，6 列输入的 P0 → P6 对应 Mesh 节点 0 → 3。3200 B 会拆成 1024、1024、1024、128 B 四次
+`WRITE_NOTIFY`，从 `src_offset_bytes` 和 `dst_offset_bytes` 开始逐块递增地址。
+每核按输入顺序发送，接收端等 C0 达到本核应收的 Tile 总数后停机。生成的程序同样受每核 32 条指令限制。
+
+该入口只检查 Tile 输入和写回计数。大小来自 `payload_bytes`，无需读取 `.pto`、flit 参数或预期路径。
+`start_cycle_applied` 为 `false`，`execution_cycles` 仅表示生成的核程序执行拍数，不能用来比较原调度。
+
 ## 运行九核示例
 
 运行 JSON 负载时，每次启动都会复位。运行阶段只需要 Python 标准库和已构建的

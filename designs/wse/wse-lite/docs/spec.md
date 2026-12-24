@@ -68,7 +68,14 @@ Link 的两项 FIFO 包含在途 Tile，发送时预留一项。传输期间可�
 ## 程序与硬件分离 {#WSE-REQ-002}
 <!-- ndf: kind=requirement modality=must refinement=L1 domain=behavior status=draft refines=WSE-INTENT-002 -->
 
-发送、订阅、等待、访存和控制流必须 (MUST) 由各核指令显式给出。驱动不得推断对端指令、重排或代替硬件执行。
+对于 `cores` 输入，发送、订阅、等待、访存和控制流必须 (MUST) 由各核指令显式给出。驱动不得推断对端指令、重排或代替硬件执行。
+
+## Tile 传输输入 {#WSE-SPEC-008}
+<!-- ndf: kind=requirement modality=must refinement=L2 domain=behavior status=draft refines=WSE-REQ-002 -->
+
+对于 `noc-tile-example/0.1` 的 `transfers`，[入口](../scripts/run.py) 必须 (MUST) 保留原物理坐标，
+列出超出 3×3 范围的请求，按输入顺序将范围内的请求转换为每次至多 1024 B 的 SRAM 写通知。
+接收核须等待全部预期写回后停机。起始拍仅作为输入信息返回。
 
 ## 指令输入 {#WSE-SPEC-004}
 <!-- ndf: kind=requirement modality=must refinement=L2 domain=behavior status=draft refines=WSE-REQ-002 -->
@@ -117,3 +124,8 @@ WRITE_NOTIFY 必须指定目的坐标 x、y。数据源 `reg` 和 `src` 二选�
 中心核 4 的四个邻居同时向它发送 Tile 时，等待 C0 达到 4 后须能读回全部四个值。
 核 0 和核 1 共用链路向核 4 连续发送共八个 Tile 时，逐块读回数据和最终计数必须正确。
 [独立链路检查](../scripts/bench.py) 连续发送 64、65、1024、64 B，必须在第 0、1、3、19 拍分别接受。
+
+## Tile 传输输入验收 {#WSE-VER-005}
+<!-- ndf: kind=verification modality=must refinement=L3 domain=verification status=draft verifies=WSE-SPEC-008 -->
+
+[运行时测试](../scripts/verify.py) 必须 (MUST) 核对坐标映射、跨 Tile 的写回次数和范围外请求的排除结果。
