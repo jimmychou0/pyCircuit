@@ -1,16 +1,12 @@
 # WSE-Lite 订阅与写入通知设计
 
-[当前实现](../README.md) 用 3×3 Mesh 连接九个自主取指的节点。
-[原来的 5×8 Mesh](../../wse-lite-backup/README.md) 已备份。
+[当前实现](../README.md)支持 3×3 和 5×8 Mesh，两种规模使用同一个 Core 和 Flit Router。
 
 ## 当前实现范围
 
-每个 [Node](../model/node.py) 有独立的 PC、寄存器、100 MiB 同步 SRAM 和四个 32 位累积计数器。
-WriteNotify 在本地 TX 队列接收数据后返回。目的节点用 RX FIFO 缓冲远端写入。[LocalSRAM](../model/sram.py) 优先处理本地 STORE，写端口空闲时才向 [SHA](../model/sha.py) 取数并生成字节掩码。
-每次写入携带 1 至 1024 字节。每跳按 64 B/cycle 传输，LocalSRAM 每拍最多写一行 1024 B，最后一行写入与 SHA 计数递增同拍生效。
-[SHA](../model/sha.py)（Sync Home Agent）按计数器编号 C 保存累计计数、订阅阈值和目标 SPR 编号。
-[SSA](../model/ssa.py)（Sync Subscribe Agent）管理本节点的四个 SPR，接收 SHA 通知并保留完成事件，供 [Core](../model/core.py) 等待和消费。
-路由器先沿 X 再沿 Y 转发，只有目的节点接收并计数。具体时序和验证边界见[Mesh 规格](spec.md)。
+每个 [Core](../model/core.py) 拥有独立的 PC、寄存器、100 MiB 同步 SRAM、RX 队列、SHA 的四个 32 位累积计数器及订阅表、SSA 的四个 SPR 事件状态。
+WriteNotify 在本地 TX 接收快照后返回。Router 将真实数据拆为 Flit，通过 XY 路由送往目的 Core。Core 按源重组完整 Tile 后放入 RX，RX 满时对尾片施加反压。
+每次程序写入携带 1 至 1024 字节，每片有效载荷由硬件配置决定。Core 写回优先服务本地 STORE，每拍最多写一行 1024 B，最后一行写入与 SHA 计数递增同拍生效。SHA 达到阈值后更新 SSA，供指令等待和消费。具体模型边界见[模型规格](spec.md)。
 
 ## 接口与完成条件
 
@@ -31,13 +27,13 @@ WriteNotify 在本地 TX 队列接收数据后返回。目的节点用 RX FIFO �
 
 ## 通知与等待
 
-Core 在同一条指令中调用 `sha.Subscribe()` 和 `ssa.Reserve(inst.spr, already_ready)`，两步原子提交。每个 C 同时最多有一个未达标的目标，每个 SPR 在等待成功前只能分配一次。
+Core 在同一条指令中登记 SHA 订阅并预留 SSA 事件槽，两步原子提交。每个 C 同时最多有一个未达标的目标，每个 SPR 在等待成功前只能分配一次。
 
 - **先订阅**时，SHA 在 Tile 最后一行写回时将 `Cnt[C]` 加一。计数每次只增加一且不能回绕，因此新值等于目标时恰好通知一次。
 - **先写回**时，若 `Cnt[C] >= expval`，SHA 返回已达标，SSA 在预留该 SPR 时直接将其标为就绪。
 - **同拍订阅和写回**时，Subscribe 检查拍初的计数，写回逻辑使用当拍的新订阅检查加一后的计数。若这次写回恰好达到阈值，下一拍就能消费该事件。
 
-SHA 写回达标时调用 `ssa.Notify(index)`。Core 只在 Wait 和 WaitAny 中读取 `ssa.Ready()`。WaitAny 的 `mask` 来自核内指令，指定允许消费的事件。即使 Core 因 TX FIFO 满而暂停执行，SSA 仍能接收并保留通知。
+SHA 写回达标时更新 SSA 的完成状态。Core 在 Wait 和 WaitAny 中检查事件是否就绪。WaitAny 的 `mask` 来自核内指令，指定允许消费的事件。即使 Core 因 TX FIFO 满而暂停执行，SSA 仍能接收并保留通知。
 
 ### 每个 SPR 如何记录一次完成
 
@@ -51,7 +47,7 @@ SHA 写回达标时调用 `ssa.Notify(index)`。Core 只在 Wait 和 WaitAny 中
 
 一个 SPR 在已分配且 `requested == completed` 时就绪。以初始值均为 0 的 SPR3 为例，订阅后请求位变成 1，完成位仍为 0。SHA 通知后两位都为 1。消费时只需解除占用，下一轮两位依次翻回 0。每个状态只有一个写入者，订阅和通知同拍发生也不会覆盖对方。
 
-Wait 和 WaitAny 没有命中时保持 PC。命中时 Core 调用 `ssa.Consume(winner)` 释放选中的 SPR，其他完成事件和累积计数保持不变。
+Wait 和 WaitAny 没有命中时保持 PC。命中时 Core 释放选中的 SPR，其他完成事件和累积计数保持不变。
 
 ## 跨轮正确性与待确认问题
 

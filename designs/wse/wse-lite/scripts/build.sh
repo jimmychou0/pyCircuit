@@ -9,11 +9,7 @@ mkdir -p "$out"
 
 units=()
 imports=()
-units_to_build=(isa router ssa sha sram bsp core node)
-if [[ "$mesh" == flit_5x8 ]]; then
-  units_to_build=(flit)
-fi
-for name in "${units_to_build[@]}" "$mesh"; do
+for name in isa tile flit sram bsp core node "$mesh"; do
   "$compiler" compile -c "$root/model/$name.py" --source-root "$root" --package-prefix wse \
     "${imports[@]}" -o "$out/$name" --replace
   units+=("$out/$name")

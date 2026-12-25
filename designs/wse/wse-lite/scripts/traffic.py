@@ -1,4 +1,4 @@
-"""Validate Flit plans and report observations from the generated Mesh."""
+"""Shared hardware configuration, execution and reports for the Flit mesh."""
 
 import csv
 import hashlib
@@ -121,34 +121,92 @@ def validate_plan(doc, hardware):
     return requests
 
 
-def reports(text, requests, hardware, trace):
-    """Decode committed observations. The host checks individual Flit identities."""
-    transfers, links, events = {}, {}, []
-    tracks = {}
-    processes = set()
-    totals = None
-    for line in text.splitlines():
-        kind, *fields = line.split()
+def reports(text, requests, hardware, trace, *, nodes=40):
+    """Decode committed observations for a scheduled plan or a core program."""
+    replay = requests is not None
+    descriptions = dict(enumerate(requests)) if replay else {}
+    lines = [line.split() for line in text.splitlines()]
+    if not replay:
+        for fields in lines:
+            if fields[0] != "D":
+                continue
+            identity, src, dst, start, size = map(int, fields[1:])
+            if identity in descriptions:
+                raise ValueError("duplicate transfer descriptor")
+            descriptions[identity] = {
+                "ir_id": f"core_{src}_packet_{identity >> 6}",
+                "src_core": src,
+                "dst_core": dst,
+                "start_cycle": start,
+                "payload_bytes": size,
+            }
+    transfers, links, events, cores = {}, {}, [], {}
+    tracks, processes = {}, set()
+    totals = program = None
+
+    def event(cycle, name, node, track_name, args):
+        pid = node + 1
+        if node not in processes:
+            processes.add(node)
+            events.append(
+                {
+                    "name": "process_name",
+                    "ph": "M",
+                    "pid": pid,
+                    "tid": 0,
+                    "args": {"name": f"Node {node}"},
+                }
+            )
+        key = (node, track_name)
+        if key not in tracks:
+            tracks[key] = len(tracks) + 1
+            events.append(
+                {
+                    "name": "thread_name",
+                    "ph": "M",
+                    "pid": pid,
+                    "tid": tracks[key],
+                    "args": {"name": track_name},
+                }
+            )
+        events.append(
+            {
+                "name": name,
+                "ph": "X",
+                "dur": 1,
+                "ts": cycle,
+                "pid": pid,
+                "tid": tracks[key],
+                "args": {"cycle": cycle, "node": node, **args},
+            }
+        )
+
+    for kind, *fields in lines:
+        if kind == "D" and not replay:
+            continue
         if kind == "T":
-            values = list(map(int, fields))
-            identity, *values = values
-            if identity in transfers or not 0 <= identity < len(requests):
+            identity, *values = map(int, fields)
+            if identity in transfers or identity not in descriptions:
                 raise ValueError("invalid transfer identity in simulator output")
             if len(values) < len(TRANSFER_STATS) + 1:
                 raise ValueError("incomplete transfer record in simulator output")
-            request = requests[identity]
+            request = descriptions[identity]
             timings = dict(
                 zip(TRANSFER_STATS, values[: len(TRANSFER_STATS)], strict=True)
             )
             route = values[len(TRANSFER_STATS) :]
-            if route[0] != request["src_core"] or route[-1] != request["dst_core"]:
+            complete = timings["received_bytes"] == request["payload_bytes"]
+            if route[0] != request["src_core"] or (
+                complete and route[-1] != request["dst_core"]
+            ):
                 raise ValueError(
                     f"{request['ir_id']} simulator route has wrong endpoints"
                 )
             if "expected_route" in request and request["expected_route"] != route:
                 raise ValueError(f"{request['ir_id']} actual route {route} differs")
-            if timings["first_link_cycle"] == -1:
-                timings["first_link_cycle"] = None
+            for field in TRANSFER_STATS[:5]:
+                if timings[field] == -1:
+                    timings[field] = None
             transfers[identity] = {
                 "id": identity,
                 **{
@@ -162,6 +220,7 @@ def reports(text, requests, hardware, trace):
                     )
                 },
                 **timings,
+                "completed": complete,
                 "route": route,
             }
         elif kind == "L":
@@ -181,100 +240,108 @@ def reports(text, requests, hardware, trace):
             if totals is not None:
                 raise ValueError("duplicate summary in simulator output")
             totals = tuple(map(int, fields))
+        elif kind == "N" and not replay:
+            node, pc, halted, *values = map(int, fields)
+            if node in cores or len(values) != 21:
+                raise ValueError("invalid core observation")
+            words = zip(values[4:20:2], values[5:20:2], strict=True)
+            cores[node] = {
+                "pc": pc,
+                "halted": bool(halted),
+                "counts": values[:4],
+                "regs": [lo | (hi << 64) for lo, hi in words],
+                "pending": bool(values[20]),
+            }
+        elif kind == "K" and not replay:
+            if program is not None:
+                raise ValueError("duplicate program completion")
+            program = tuple(map(int, fields))
         elif kind == "E" and trace:
-            cycle, event, node, other, identity, sequence = fields
-            identity = int(identity)
-            if not 0 <= identity < len(requests):
+            cycle, name, node, other, identity, sequence = fields
+            node, other, identity = int(node), int(other), int(identity)
+            if identity not in descriptions:
                 raise ValueError("invalid trace identity in simulator output")
-            pid = int(node) + 1
-            if node not in processes:
-                processes.add(node)
-                events.append(
-                    {
-                        "name": "process_name",
-                        "ph": "M",
-                        "pid": pid,
-                        "tid": 0,
-                        "args": {"name": f"Router {node}"},
-                    }
-                )
-            track_name = event + (
+            ir_id = descriptions[identity]["ir_id"]
+            track = name + (
                 f" {node} → {other}"
-                if event in ("link", "arbitration", "blocked")
+                if name in ("link", "arbitration", "blocked")
                 else ""
             )
-            # Multiple contenders can wait for the same output on one cycle.
-            if event in ("arbitration", "blocked", "request"):
-                track_name += f" {requests[identity]['ir_id']}"
-            key = (pid, track_name)
-            if key not in tracks:
-                tracks[key] = len(tracks) + 1
-                events.append(
-                    {
-                        "name": "thread_name",
-                        "ph": "M",
-                        "pid": pid,
-                        "tid": tracks[key],
-                        "args": {"name": track_name},
-                    }
-                )
-            events.append(
-                {
-                    "name": event,
-                    "ph": "X",
-                    "dur": 1,
-                    "ts": int(cycle),
-                    "pid": pid,
-                    "tid": tracks[key],
-                    "args": {
-                        "cycle": int(cycle),
-                        "ir_id": requests[identity]["ir_id"],
-                        "seq": int(sequence),
-                        "node": int(node),
-                        "other": int(other),
-                    },
-                }
+            if name in ("arbitration", "blocked", "request"):
+                track += f" {ir_id}"
+            event(
+                int(cycle),
+                name,
+                node,
+                track,
+                {"other": other, "ir_id": ir_id, "seq": int(sequence)},
             )
+        elif kind == "C" and trace and not replay:
+            cycle, name, node, detail, value = fields
+            detail, value = int(detail), int(value)
+            args = (
+                {"counter": detail, "count": value}
+                if name == "notify"
+                else {"pc": detail, "value": value}
+            )
+            track = f"core {name}" + (f" counter {detail}" if name == "notify" else "")
+            event(int(cycle), name, int(node), track, args)
         else:
             raise ValueError("unrecognized simulator output record")
-    if totals is None or len(totals) != 3 or len(transfers) != len(requests):
+    if totals is None or len(totals) != 3 or transfers.keys() != descriptions.keys():
         raise ValueError("incomplete simulator output")
+    cols = 8 if nodes == 40 else 3
     expected_links = {
         edge
-        for node in range(40)
-        for neighbor in (node + 1, node + 8)
-        if neighbor < 40 and (neighbor == node + 8 or node // 8 == neighbor // 8)
+        for node in range(nodes)
+        for neighbor in (node + 1, node + cols)
+        if neighbor < nodes
+        and (neighbor == node + cols or node // cols == neighbor // cols)
         for edge in ((node, neighbor), (neighbor, node))
     }
     if links.keys() != expected_links:
-        raise ValueError("simulator output must contain all 134 directed links")
+        raise ValueError(
+            f"simulator output must contain all {len(expected_links)} directed links"
+        )
     cycles, arbitration, blocked = totals
     width = hardware["payload_bytes_per_flit"]
     for transfer in transfers.values():
         count = (transfer["payload_bytes"] + width - 1) // width
-        if transfer["sent_flits"] != count or transfer["received_flits"] != count:
-            raise ValueError(f"{transfer['ir_id']} did not deliver all Flits")
-        if (
-            transfer["sent_bytes"] != transfer["payload_bytes"]
-            or transfer["received_bytes"] != transfer["payload_bytes"]
-        ):
-            raise ValueError(f"{transfer['ir_id']} byte count mismatch")
-    last = max(row["last_receive_cycle"] for row in transfers.values())
-    if cycles != last + 1:
+        if replay or transfer["completed"]:
+            if transfer["sent_flits"] != count or transfer["received_flits"] != count:
+                raise ValueError(f"{transfer['ir_id']} did not deliver all Flits")
+            if (
+                transfer["sent_bytes"] != transfer["payload_bytes"]
+                or transfer["received_bytes"] != transfer["payload_bytes"]
+            ):
+                raise ValueError(f"{transfer['ir_id']} byte count mismatch")
+    last = max(
+        (
+            row["last_receive_cycle"]
+            for row in transfers.values()
+            if row["last_receive_cycle"] is not None
+        ),
+        default=None,
+    )
+    if replay and cycles != last + 1:
         raise ValueError("simulator execution and final reception cycles disagree")
     for link in links.values():
         link["utilization"] = link["busy_cycles"] / cycles
-    rows = [transfers[i] for i in range(len(requests))]
+    rows = [transfers[i] for i in sorted(transfers)]
     wire_rows = [links[key] for key in sorted(links)]
     peak = max(row["flits"] for row in wire_rows)
     summary = {
-        "status": "completed",
+        "status": "completed" if replay else "halted",
         "hardware": hardware,
         "execution_cycles": cycles,
-        "active_cycles": cycles - min(row["start_cycle"] for row in rows),
+        "active_cycles": cycles - min((row["start_cycle"] for row in rows), default=0),
         "last_receive_cycle": last,
         "critical_transfers": [
-            row["ir_id"] for row in rows if row["last_receive_cycle"] == last
+            row["ir_id"]
+            for row in rows
+            if last is not None
+            and row["completed"]
+            and row["last_receive_cycle"] == last
         ],
         "transfer_count": len(rows),
         "sent_flits": sum(row["sent_flits"] for row in rows),
@@ -293,18 +360,61 @@ def reports(text, requests, hardware, trace):
             if peak and row["flits"] == peak
         ],
     }
+    if not replay:
+        if program is None or len(program) != 3 or len(cores) != nodes:
+            raise ValueError("incomplete core-program result")
+        load_cycles, end, pending = program
+        if (
+            cycles != end
+            or pending != sum(core["pending"] for core in cores.values())
+            or not all(core["halted"] for core in cores.values())
+        ):
+            raise ValueError("core-program termination mismatch")
+        summary.update(
+            {
+                "completed_transfers": sum(row["completed"] for row in rows),
+                "incomplete_transfers": [
+                    row["ir_id"] for row in rows if not row["completed"]
+                ],
+                "inflight_flits": summary["sent_flits"] - summary["received_flits"],
+                "pending_nodes": pending,
+                "network_drained": pending == 0
+                and all(row["completed"] for row in rows),
+            }
+        )
+        summary["status"] = "completed" if summary["network_drained"] else "in_flight"
+        summary = {
+            "status": "halted",
+            "load_cycles": load_cycles,
+            "execution_cycles": cycles,
+            "network": summary,
+            "cores": {str(i): cores[i] for i in range(nodes)},
+        }
     return summary, rows, wire_rows, events
 
 
 def write_reports(folder, summary, transfers, links, events, trace):
     folder.mkdir(parents=True, exist_ok=True)
-    # Validate the complete result before publishing any report.
     with tempfile.TemporaryDirectory(prefix=".reports-", dir=folder) as temporary:
         staging = Path(temporary)
         (staging / "summary.json").write_text(json.dumps(summary, indent=2) + "\n")
-        for name, rows in (("transfers", transfers), ("links", links)):
+        transfer_fields = (
+            "id",
+            "ir_id",
+            "src_core",
+            "dst_core",
+            "start_cycle",
+            "payload_bytes",
+            *TRANSFER_STATS,
+            "completed",
+            "route",
+        )
+        for name, rows, fields in (
+            ("transfers", transfers, transfer_fields),
+            ("links", links, links[0].keys()),
+        ):
             with (staging / f"{name}.csv").open("w", newline="") as stream:
-                writer = csv.DictWriter(stream, fieldnames=rows[0].keys())
+                writer = csv.DictWriter(stream, fieldnames=fields)
                 writer.writeheader()
                 for row in rows:
                     writer.writerow(
@@ -328,17 +438,22 @@ def write_reports(folder, summary, transfers, links, events, trace):
             (folder / "trace.perfetto.json").unlink(missing_ok=True)
 
 
-def run_traffic(path, doc, sim, limit, hardware_path, out_dir, trace):
-    hardware = hardware_config(hardware_path)
-    requests = validate_plan(doc, hardware)
-    # Reserve room for the final 32-bit interval in the hardware time counter.
-    limit = integer(
-        1_000_000 if limit is None else limit, "max-cycles", 1, (1 << 64) - (1 << 32)
-    )
-    if sim is None:
-        sim = ROOT / ".pycircuit_out/flit_5x8/wse-mesh"
+def execute(
+    path,
+    sim,
+    data,
+    hardware_path,
+    out_dir,
+    trace,
+    requests,
+    hardware,
+    *,
+    nodes=40,
+    logical_nodes=None,
+):
+    """Drive the shared simulator and publish only validated reports."""
     if trace and out_dir is None:
-        out_dir = ROOT / ".pycircuit_out/flit_5x8/results"
+        out_dir = sim.parent / "results"
     if out_dir is not None:
         targets = {
             (out_dir / name).resolve()
@@ -354,10 +469,57 @@ def run_traffic(path, doc, sim, limit, hardware_path, out_dir, trace):
             for source in (path, hardware_path, sim)
         ):
             raise ValueError("report output would replace an input file")
+    result = subprocess.run([sim], input=data, text=True, capture_output=True)
+    if result.returncode:
+        diagnostics = []
+        for line in result.stderr.splitlines():
+            fields = line.split(maxsplit=2)
+            if (
+                requests is not None
+                and len(fields) == 3
+                and fields[0] == "transfer"
+                and fields[1].isdigit()
+                and int(fields[1]) < len(requests)
+            ):
+                line = f"transfer {requests[int(fields[1])]['ir_id']} {fields[2]}"
+            diagnostics.append(line)
+        raise ValueError(
+            "\n".join(diagnostics) or f"simulator exited {result.returncode}"
+        )
+    summary, transfers, links, events = reports(
+        result.stdout, requests, hardware, trace, nodes=nodes
+    )
+    if logical_nodes is not None:
+        physical = summary["cores"]
+        summary["cores"] = {
+            str(i): physical[str(node)] for i, node in enumerate(logical_nodes)
+        }
+    summary["input_sha256"] = hashlib.sha256(path.read_bytes()).hexdigest()
+    summary["simulator_sha256"] = hashlib.sha256(sim.read_bytes()).hexdigest()
+    if out_dir is not None:
+        write_reports(out_dir, summary, transfers, links, events, trace)
+    return summary
+
+
+def header(replay, hardware, limit, count, trace):
     knobs = [hardware[key] for key in HARDWARE_LIMITS]
     knobs.append(ARBITRATION.index(hardware["arbitration"]))
-    data = " ".join(map(str, knobs)) + "\n"
-    data += f"{limit} {len(requests)} {int(trace)}\n"
+    return (
+        f"{int(replay)} "
+        + " ".join(map(str, knobs))
+        + f"\n{limit} {count} {int(trace)}\n"
+    )
+
+
+def run_traffic(path, doc, sim, limit, hardware_path, out_dir, trace):
+    hardware = hardware_config(hardware_path)
+    requests = validate_plan(doc, hardware)
+    limit = integer(
+        1_000_000 if limit is None else limit, "max-cycles", 1, (1 << 64) - (1 << 32)
+    )
+    if sim is None:
+        sim = ROOT / ".pycircuit_out/mesh_5x8/wse-mesh"
+    data = header(True, hardware, limit, len(requests), trace)
     for request in requests:
         data += (
             " ".join(
@@ -372,23 +534,4 @@ def run_traffic(path, doc, sim, limit, hardware_path, out_dir, trace):
             )
             + "\n"
         )
-    result = subprocess.run([sim], input=data, text=True, capture_output=True)
-    if result.returncode:
-        diagnostics = []
-        for line in result.stderr.splitlines():
-            fields = line.split(maxsplit=2)
-            if len(fields) == 3 and fields[0] == "transfer" and fields[1].isdigit():
-                name = requests[int(fields[1])]["ir_id"]
-                line = f"transfer {name} {fields[2]}"
-            diagnostics.append(line)
-        raise ValueError(
-            "\n".join(diagnostics) or f"simulator exited {result.returncode}"
-        )
-    summary, transfers, links, events = reports(
-        result.stdout, requests, hardware, trace
-    )
-    summary["input_sha256"] = hashlib.sha256(path.read_bytes()).hexdigest()
-    summary["simulator_sha256"] = hashlib.sha256(Path(sim).read_bytes()).hexdigest()
-    if out_dir is not None:
-        write_reports(out_dir, summary, transfers, links, events, trace)
-    return summary
+    return execute(path, sim, data, hardware_path, out_dir, trace, requests, hardware)

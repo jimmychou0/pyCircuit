@@ -2,11 +2,13 @@
 
 import argparse
 import json
-import subprocess
 from itertools import zip_longest
 from pathlib import Path
 
+from traffic import execute, hardware_config, header, run_traffic
+
 ROOT = Path(__file__).resolve().parents[1]
+SRAM_BYTES = 104_857_600
 # One JSON object per model/isa.py Instruction.
 OPS = {
     "HALT": (0, ()),
@@ -75,6 +77,14 @@ def word(inst, size, limits):
         if "reg" in inst and args["length"] > 16:
             raise ValueError("use src for Tiles larger than 16 bytes")
 
+    if op in ("LOAD", "STORE") and args["addr"] + 4 > SRAM_BYTES:
+        raise ValueError("memory access exceeds the 100 MiB local SRAM")
+    if op == "WRITE_NOTIFY":
+        if args["addr"] + args["length"] > SRAM_BYTES:
+            raise ValueError("destination Tile exceeds the 100 MiB local SRAM")
+        if "src" in inst and args["src"] + args["length"] > SRAM_BYTES:
+            raise ValueError("source Tile exceeds the 100 MiB local SRAM")
+
     # Match host.cpp readWord, splitting the 128-bit immediate low word first.
     hi, lo = divmod(args["imm"], 1 << 64)
     return (
@@ -104,18 +114,6 @@ def program(core, instructions, pair, limits, groups):
             raise ValueError(f"core {core} PC {pc}: {exc}") from exc
 
 
-# ndf: implements=WSE-SPEC-005
-def state(line):
-    pc, halted, *values = map(int, line.split())
-    words = zip(values[4::2], values[5::2], strict=True)
-    return {
-        "pc": pc,
-        "halted": bool(halted),
-        "counts": values[:4],
-        "regs": [lo | (hi << 64) for lo, hi in words],
-    }
-
-
 def bsp_memberships(config, nodes, count):
     """Translate logical program IDs into one slot mask per physical node."""
     if not isinstance(config, dict):
@@ -142,11 +140,7 @@ def bsp_memberships(config, nodes, count):
 def run(path, sim, limit, *, hardware=None, out_dir=None, trace=False):
     doc = json.loads(path.read_text())
     if isinstance(doc, dict) and "transfers" in doc:
-        from traffic import run_traffic
-
         return run_traffic(path, doc, sim, limit, hardware, out_dir, trace)
-    if hardware is not None or out_dir is not None or trace:
-        raise ValueError("hardware and report options require a transfers plan")
     if not isinstance(doc, dict) or doc.keys() - {"cores", "bsp_groups"}:
         raise ValueError("expected cores and optional bsp_groups")
     cores = doc.get("cores")
@@ -175,17 +169,22 @@ def run(path, sim, limit, *, hardware=None, out_dir=None, trace=False):
             core, cores[str(core)], len(cores) == 2, limits, groups[node]
         )
     rows = list(zip_longest(*streams, fillvalue=halt))
-    data = f"{len(rows)} {limit}\n" + " ".join(map(str, groups)) + "\n"
+    config = hardware_config(hardware)
+    data = header(False, config, limit, len(rows), trace)
+    data += " ".join(map(str, groups)) + "\n"
     data += "".join(" ".join(row) + "\n" for row in rows)
-    result = subprocess.run([sim], input=data, text=True, stdout=subprocess.PIPE)
-    if result.returncode:
-        raise SystemExit(1)
-    cycles, *states = result.stdout.splitlines()
-    return {
-        "load_cycles": len(rows),
-        "execution_cycles": int(cycles),
-        "cores": {str(i): state(states[n]) for i, n in enumerate(nodes)},
-    }
+    return execute(
+        path,
+        sim,
+        data,
+        hardware,
+        out_dir,
+        trace,
+        None,
+        config,
+        nodes=len(streams),
+        logical_nodes=nodes,
+    )
 
 
 if __name__ == "__main__":

@@ -1,81 +1,51 @@
 # WSE-Lite Mesh
 
-评估编译器的通信计划时，用 [40 核 Flit 级 NoC](docs/flit.md)。`transfers` 输入直接指定物理端点和请求时刻。运行核程序时，用下文的 `cores` 输入，保留 Tile 传输、SRAM 写回、通知和 BSP 行为。
+WSE-Lite 用同一个 pyCircuit Mesh 执行核程序和通信计划。每个 Node 连接一个 Core 和一个 Flit Router，支持 3×3 和 5×8 两种规模。`cores` 装载核程序，`transfers` 提供定时通信请求，两种输入共用 [驱动](scripts/run.py)、[C++ Host](scripts/host.cpp)、拆包、路由、仲裁和链路模型。
 
-默认的 [3×3 Mesh](model/mesh_3x3.py) 连接九个自主取指的 [Node](model/node.py)。每个节点有独立的 [Router](model/router.py)，核等待或停机时仍可转发 Tile。
-节点编号为 `3 * y + x`，水平方向为 X，竖直方向为 Y。每条单向 Link 的带宽为 64 B/cycle，每个节点有 100 MiB 同步 SRAM，行宽为 1024 B。
-
-```text
-0 (0,0) ⇄ 1 (1,0) ⇄ 2 (2,0)
-   ↕         ↕         ↕
-3 (0,1) ⇄ 4 (1,1) ⇄ 5 (2,1)
-   ↕         ↕         ↕
-6 (0,2) ⇄ 7 (1,2) ⇄ 8 (2,2)
-```
-
-所有 Router 都有本地、北、南、东、西五组收发端口。节点间共有 24 条单向链路，边界上没有邻居的端口连接空闲 Link。
-每跳按 Tile 的有效长度占用链路 1 到 16 拍。接收端按行写回。SHA 在最后一行提交时更新本地计数器，达到目标后通知 SSA。
-
-## 目录
-
-| 目录 | 内容 |
-| --- | --- |
-| [workloads/](workloads/) | [双核 Copy](workloads/copy.json)、[九核 Mesh 变长传输](workloads/mesh.json)、[两轮 BSP 同步](workloads/bsp.json) |
-| [docs/](docs/) | [使用指南与指令格式](docs/usage.md)、[Mesh 规格](docs/spec.md)、[订阅与通知](docs/notifications.md) |
-| [model/](model/) | [指令定义](model/isa.py)、[Core](model/core.py)、[LocalSRAM](model/sram.py)、[Node](model/node.py)、[SHA 写回与订阅](model/sha.py)、[SSA 与 SPR 事件寄存器](model/ssa.py)、[Router 与 Link](model/router.py)、[BSP 同步单元](model/bsp.py)、[Mesh](model/mesh_3x3.py) |
-| [scripts/](scripts/) | 构建脚本、运行时驱动、行为级 C++ 仿真和回归检查 |
+核程序发送的真实数据逐片经过网络。目的 Core 重组 Tile，通过 RX 队列写入本地 SRAM，最后一行提交时由 Core 内的 SHA 递增计数并通知 SSA。等待或停机的核仍可转发和接收数据。
 
 ## 快速运行
 
-按[安装说明](../../../docs/getting-started/installation.md)从当前仓库构建 pyCircuit SDK。
-构建需要 Python 3.11+、CMake 3.25+、Ninja 和 C++20。SDK 默认在仓库的
-`.pycircuit_out/install`，也可用 `PYC_TOOLCHAIN_ROOT` 指定绝对路径。
+按[安装说明](../../../docs/getting-started/installation.md)从当前仓库构建 pyCircuit SDK。构建需要 Python 3.11+、CMake 3.25+、Ninja 和 C++20。SDK 默认在仓库的 `.pycircuit_out/install`，也可用 `PYC_TOOLCHAIN_ROOT` 指定绝对路径。
 
 ```bash
 cd designs/wse/wse-lite
 bash scripts/build.sh
 python3 scripts/run.py workloads/copy.json
-python3 scripts/run.py workloads/mesh.json
+python3 scripts/run.py workloads/relay.json --out-dir .pycircuit_out/relay --trace
 python3 scripts/run.py workloads/bsp.json
 ```
 
-仿真器为九个节点共分配 900 MiB SRAM。三份 JSON 共用同一仿真器。修改程序或 BSP 分组后可直接重新运行。
-九核示例中，核 0、3、6 向核 8 发送五个 Tile。核 8 等到 C1 达到 5 后读回数据，R1、R2 分别为 42 和 99。
-[BSP 示例](docs/usage.md#bsp-组同步)中，核 0 和核 8 在同一槽会合两次，核 8 最后读回 42。等待期间 Router 和写回继续推进。
+[接力负载](workloads/relay.json)让核 0 向核 1 发送跨 SRAM 行的九字节数据。核 1 等待写回、读取数据，再从接收地址发送给核 2。核 2 等待自己的通知后读取最终数据。这个依赖由程序和目的端写回建立。
 
-## 40 核 Flit 级 NoC
+## 5×8 Mesh
 
-在同一目录构建一次，换计划或调整[硬件假设](configs/flit_5x8.json)时直接运行。两份示例仅改变第二笔传输的目的核。
-
-```bash
-bash scripts/build.sh flit_5x8
-python3 scripts/run.py workloads/shared.json --out-dir .pycircuit_out/shared --trace
-python3 scripts/run.py workloads/disjoint.json --out-dir .pycircuit_out/disjoint --trace
-python3 scripts/verify_flit.py
-```
-
-[回放指南](docs/flit.md)说明两份计划分别需要 37 拍和 22 拍的原因，以及如何从 Perfetto 找到仲裁等待。
-
-## 5×8 核程序 Mesh
-
-[5×8 模型](model/mesh_5x8.py) 按 `8 * y + x` 编号。[40 核负载](workloads/mesh_5x8.json) 中，核 i 每轮向核 `39 - i` 发送一个 1 KiB SRAM Tile，等待对端写回，共 50 轮。两种 Mesh 使用相同的八槽 BSP 语义，`bsp_groups` 沿用各自的核编号。
+3×3 节点编号为 `3 * y + x`，5×8 为 `8 * y + x`。两种规模使用相同的 Core、Router 和 BSP 语义。每个 Core 有 100 MiB 同步 SRAM，行宽为 1024 B。
 
 ```bash
 bash scripts/build.sh mesh_5x8
 python3 scripts/run.py workloads/mesh_5x8.json
-python3 scripts/verify.py --mesh-5x8
+python3 scripts/run.py workloads/shared.json --out-dir .pycircuit_out/shared --trace
+python3 scripts/run.py workloads/disjoint.json --out-dir .pycircuit_out/disjoint --trace
 ```
 
-## 验证
+`cores` 根据核数选择仿真器。`transfers` 当前接受 5×8 拓扑。调整[硬件参数](configs/flit_5x8.json)时用 `--hardware` 指定覆盖文件，修改程序或通信计划无需重编译。
 
-在 `designs/wse/wse-lite` 下运行以下命令。
+## 文档与验证
+
+| 内容 | 入口 |
+| --- | --- |
+| 核程序、指令和接力示例 | [使用指南](docs/usage.md) |
+| Core、Router、RX 与写回关系 | [模型规格](docs/spec.md) |
+| 通信计划、硬件参数和报告 | [Flit 网络指南](docs/flit.md) |
+| 计数器、订阅与事件消费 | [通知语义](docs/notifications.md) |
+| 模型 | [Core](model/core.py)、[Node](model/node.py)、[Router](model/flit.py)、[3×3 Mesh](model/mesh_3x3.py)、[5×8 Mesh](model/mesh_5x8.py) |
+
+以下命令是验证入口，构建后的实际运行结果才是当前版本的证据。
 
 ```bash
-# 检查运行时负载，需要先执行 scripts/build.sh
 python3 scripts/verify.py
-
-# 构建并运行 JSON 负载回归和独立 Link、BSP 和 Flit Router 时序检查
 bash scripts/test.sh
+python3 scripts/verify.py --mesh-5x8
+python3 scripts/verify_flit.py
 ```
-
-[旧版备份](../wse-lite-backup/README.md)保留 5×8 Mesh 和原有工作负载。

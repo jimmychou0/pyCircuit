@@ -1,23 +1,24 @@
-# 40 核 Flit 级 NoC 回放
+# Flit 网络输入与观察
 
 给定物理核放置和发流时间表，仿真器逐拍计算每片 Flit 何时能注入、走过哪些链路、在哪里等待，以及目的端何时收齐整包。可用它比较编译器产生的不同调度方案。比较时保持硬件配置和仿真器版本一致。
 
-## 第一次比较
+## 比较通信计划
 
-在 `designs/wse/wse-lite` 下按 [README](../README.md#40-核-flit-级-noc) 构建并运行 [共享链路](../workloads/shared.json) 和 [分离链路](../workloads/disjoint.json) 两份计划。两笔 1 KiB 传输同时请求，第一笔固定为 0→18。只改变第二笔的目的核。
+在 `designs/wse/wse-lite` 下构建同一份 5×8 Mesh，再运行[共享链路](../workloads/shared.json)和[分离链路](../workloads/disjoint.json)计划。
 
-| 第二笔传输 | 两条路径的公共链路 | 最忙单向链路占用 | 最后接收拍 | 执行拍数 |
-| --- | --- | ---: | ---: | ---: |
-| 4→26 | 2→10、10→18 | 32 拍 | 36 | 37 |
-| 4→30 | 无 | 16 拍 | 21 | 22 |
+```bash
+bash scripts/build.sh mesh_5x8
+python3 scripts/run.py workloads/shared.json --out-dir .pycircuit_out/shared --trace
+python3 scripts/run.py workloads/disjoint.json --out-dir .pycircuit_out/disjoint --trace
+```
 
-两份计划都传 2048 B、32 片，分别走 4 跳和 5 跳，合计 144 次链路传输、9216 B·hop。默认配置下，第 3 拍来自东、西的两片在 Router 2 争用南向出口。东侧先走，之后逐片轮换。2→10 和 10→18 各忙 32 拍，但前者出现 31 次仲裁等待，后者为 0。只看利用率会把两条链路都当成竞争点。
+两笔 1 KiB 传输同时请求，第一笔固定为 0→18。第二笔从 4→26 改为 4→30 后，两条路径不再共享链路。用本次生成的 `execution_cycles`、链路利用率和仲裁等待比较结果。
 
-在 Perfetto 打开 `.pycircuit_out/shared/trace.perfetto.json`，展开 Router 2 的 `link 2 → 10` 和 `arbitration 2 → 10` 轨道。点击事件查看 `ir_id`、片号 `seq` 和原始拍号 `cycle`。图中 1 µs 代表 1 仿真拍，未假设芯片频率。
+在 Perfetto 打开 `trace.perfetto.json`，检查链路传输、仲裁和下游阻塞轨道。事件带有 `ir_id`、片号 `seq` 和原始拍号 `cycle`。图中 1 µs 代表 1 仿真拍，未假设芯片频率。
 
 ## 输入计划
 
-`python3 scripts/run.py <plan.json>` 默认只向标准输出打印摘要。每份文件只用一种输入，Flit 回放用 `transfers`，原有核程序用 [`cores`](usage.md)。构建完成后可直接换 JSON。
+`python3 scripts/run.py <plan.json>` 默认只向标准输出打印摘要。每份文件只用一种输入，Flit 回放用 `transfers`，核程序用 [`cores`](usage.md)，两者进入同一个 Router。构建完成后可直接换 JSON。
 
 ```json
 {
@@ -49,9 +50,9 @@
 | `eject_interval` | 1 | 每核两次成功接收的最小拍距，1 到 255。停收可逐跳反压到源 |
 | `arbitration` | `round_robin` | 逐片轮询。也可设 `fixed` 固定优先级，或 `packet_round_robin` 锁定出口至尾片，包内空拍也保留 |
 
-[Mesh](../model/flit_5x8.py) 连接 40 个 [Router](../model/flit.py)，共 134 条单向链路。固定先 X 后 Y，无多播，每方向每拍最多一片。每个输入只有一个 FIFO。五个出口独立仲裁，输入优先级初始为本地、北、东、南、西，轮询只在成功传输后更新。改变载荷宽度不会增加每拍可并发的片数。链路的 `Port.valid` 表示本拍实际传送一片，反向的 `Edge.space` 表示接收端的链路槽位尚有剩余。链路用带到达拍的槽位表建模，以便在运行时改变容量和延迟。无竞争、默认配置下，首片在拍 s 注入，经过 H 跳，首片在 s+H+1 接收，连续 F 片的尾片在 s+H+F 接收。
+[Mesh](../model/mesh_5x8.py) 连接 40 个 [Router](../model/flit.py)，共 134 条单向链路。固定先 X 后 Y，无多播，每方向每拍最多一片。每个输入只有一个 FIFO。五个出口独立仲裁，输入优先级初始为本地、北、东、南、西，轮询只在成功传输后更新。改变载荷宽度不会增加每拍可并发的片数。链路的 `Port.valid` 表示本拍实际传送一片，反向的 `Edge.space` 表示接收端的链路槽位尚有剩余。链路用带到达拍的槽位表建模，以便在运行时改变容量和延迟。无竞争、默认配置下，首片在拍 s 注入，经过 H 跳，首片在 s+H+1 接收，连续 F 片的尾片在 s+H+F 接收。
 
-[驱动](../scripts/traffic.py) 校验计划，[Host](../scripts/flit_host.cpp) 按源提供描述符，保持到尾片注入，推进生成的电路并检查实际事件。拆包、发片节奏、链路时延、选路、仲裁、反压和按源重组都由 pyCircuit 完成。目的核接受尾片时产生一次完成事件。所有请求完成、队列和重组状态清空才成功。
+[驱动](../scripts/traffic.py) 校验计划，[Host](../scripts/host.cpp) 按源提供描述符，保持到尾片注入，推进生成的电路并检查实际事件。拆包、发片节奏、链路时延、选路、仲裁、反压和按源重组都由 pyCircuit 完成。目的核接受尾片时产生一次完成事件。所有请求完成、队列和重组状态清空才成功。
 
 ## 结果与边界
 
@@ -64,4 +65,4 @@
 | `links.csv` | 全部 134 条有向链路的成功传输、有效字节、忙碌拍和利用率。仲裁落选和下游停收按等待的输入逐拍累加，可超过执行拍数。摘要另含本地出口等待 |
 | `trace.perfetto.json` | 加 `--trace` 导出请求、注入、源阻塞、仲裁落选、下游阻塞、逐跳传输和接收事件 |
 
-回放只传元数据，检查片序号、有效字节、路径与整包完成。未模拟真实数据、核计算、SRAM 写回、SHA 通知和 BSP 依赖。网络收齐不能用来判定远端数据已可见，也不能据此推断完整 Kernel 耗时。原有核程序仍走 Tile 传输路径。
+`transfers` 当前只提供通信描述符，检查片序号、有效字节、路径和整包完成，不提供应用数据或触发 Core 写回。需要真实数据、核计算、SHA 通知、BSP 和接力依赖时使用 `cores`。核程序的数据通过同一 Router 拆成 Flit，经相同的仲裁、链路和反压，到目的 Core 重组并写回。网络尾片到达不能单独证明 SRAM 数据已可见。

@@ -2,6 +2,8 @@
 
 # ruff: noqa: F821, F823, N802 -- captured state and forward queue connections
 import pycircuit as ac
+from wse.model.isa import bit_offset
+from wse.model.tile import Tile
 
 
 @ac.struct
@@ -25,6 +27,13 @@ class Command:
 
 
 @ac.struct
+class Packet:
+    command: Command
+    tile: Tile
+    replay: ac.u1
+
+
+@ac.struct
 class Flit:
     transfer: ac.u32
     src: ac.u6
@@ -32,6 +41,9 @@ class Flit:
     seq: ac.u32
     size: ac.u7
     last: ac.u1
+    data: ac.bits[512]
+    addr: ac.u27
+    counter: ac.u2
 
 
 @ac.struct
@@ -56,7 +68,17 @@ class Receipt:
 
 
 @ac.struct
+class Segment:
+    valid: ac.u1
+    flit: Flit
+    offset: ac.u11
+    addr: ac.u27
+    counter: ac.u2
+
+
+@ac.struct
 class Observation:
+    offered: Command
     completed: Receipt
     injected: Port
     stall: ac.u1
@@ -75,10 +97,11 @@ def widen(size: ac.u7) -> ac.u32:
 
 @ac.module
 def Packetizer(
-    cfg: Config, now: ac.u64, node: ac.u6, cmd: Command, space: ac.u1
+    cfg: Config, now: ac.u64, node: ac.u6, packet: Packet, space: ac.u1
 ) -> tuple[Port, ac.u1]:
-    # The host holds cmd until its tail is accepted. Time advances even if
-    # the source stalls. Only a successful injection schedules the next flit.
+    # TX or the driver holds the packet until its tail is accepted. Even if
+    # the source stalls, only a successful injection schedules the next Flit.
+    cmd = packet.command
     seq: ac.u32 = 0
     offset: ac.u32 = 0
     due: ac.u64 = 0
@@ -86,8 +109,21 @@ def Packetizer(
     left = cmd.length - offset
     last = left <= widen(cfg.flit_bytes)
     size = left[0:7] if last else cfg.flit_bytes
+    # Low byte first. Only the valid bytes belong to this Flit, even when
+    # the configured width is less than the 512-bit physical payload.
+    shifted = packet.tile.data >> bit_offset(offset[0:11])
+    one: ac.bits[512] = 1
+    data = shifted[0:512] & ((one << bit_offset(size)) - 1)
     flit = Flit(
-        transfer=cmd.transfer, src=node, dst=cmd.dst, seq=seq, size=size, last=last
+        transfer=cmd.transfer,
+        src=node,
+        dst=cmd.dst,
+        seq=seq,
+        size=size,
+        last=last,
+        data=data,
+        addr=packet.tile.dst if seq == 0 else 0,
+        counter=packet.tile.counter if seq == 0 else 0,
     )
 
     @ac.rule(guard=lambda: eligible & space)
@@ -149,12 +185,14 @@ class Context:
     transfer: ac.u32
     expected: ac.u32
     length: ac.u32
+    addr: ac.u27
+    counter: ac.u2
 
 
 @ac.module
 def Reassembler(
-    cfg: Config, node: ac.u6, now: ac.u64, delivery: Port
-) -> tuple[ac.u1, ac.u1, Receipt]:
+    cfg: Config, node: ac.u6, now: ac.u64, delivery: Port, replay: ac.u1
+) -> tuple[ac.u1, ac.u1, Receipt, Segment]:
     # XY and same-source FIFO ordering permit one active context per source.
     pending: ac.table[64, Context] = 0
     active: ac.u6 = 0
@@ -163,6 +201,8 @@ def Reassembler(
     f = delivery.flit
     ctx = pending[f.src]
     length = ctx.length + widen(f.size)
+    addr = f.addr if f.seq == 0 else ctx.addr
+    counter = f.counter if f.seq == 0 else ctx.counter
     receipt = Receipt(valid=delivery.valid & f.last, transfer=f.transfer, length=length)
 
     @ac.rule(guard=lambda: delivery.valid)
@@ -176,6 +216,8 @@ def Reassembler(
             transfer=f.transfer,
             expected=0 if f.last else f.seq + 1,
             length=0 if f.last else length,
+            addr=addr,
+            counter=counter,
         )
         if (f.seq == 0) & ~f.last:
             active = active + 1
@@ -184,7 +226,16 @@ def Reassembler(
         gap: ac.u64 = cfg.eject
         due = now + gap
 
-    return now >= due, active != 0, receipt
+    # RX owns the payload RAM. Replay uses the same metadata, arbitration
+    # and completion checks but does not write the core's SRAM.
+    segment = Segment(
+        valid=delivery.valid & ~replay,
+        flit=f,
+        offset=ctx.length[0:11],
+        addr=addr,
+        counter=counter,
+    )
+    return now >= due, active != 0, receipt, segment
 
 
 # One request per nonempty input, one independent arbiter per output.
@@ -218,7 +269,12 @@ def match(a: ac.u3, b: ac.u3) -> ac.u1:
 
 @ac.module
 def Arbiter(
-    req: Requests, output: ac.u3, space: ac.u1, policy: ac.u2, tails: ac.u5
+    req: Requests,
+    output: ac.u3,
+    space: ac.u1,
+    policy: ac.u2,
+    tails: ac.u5,
+    tail_space: ac.u1,
 ) -> ac.u5:
     # Bit 0 is the local input. A locked output waits through gaps within a
     # packet. Fixed priority never moves the initial round-robin mask.
@@ -231,6 +287,10 @@ def Arbiter(
         match(req.north, output),
         match(req.local, output),
     )
+    # A full RX excludes tails only. A different source can still deliver
+    # a body Flit into its reassembly context in the same cycle.
+    if ~tail_space:
+        waiting = waiting & ~tails
     preferred = waiting & priority
     choices = preferred if preferred != 0 else waiting
     eligible = (waiting & owner) if owner != 0 else choices
@@ -263,8 +323,12 @@ def Crossbar(
     return Port(valid=1 if grant != 0 else 0, flit=data)
 
 
-def observe(port: Port, output: ac.u3, sent: ac.u1, space: ac.u6) -> Movement:
+def observe(
+    port: Port, output: ac.u3, sent: ac.u1, space: ac.u6, tail_space: ac.u1
+) -> Movement:
     ready = (space >> output) & 1
+    if (output == 5) & port.flit.last & ~tail_space:
+        ready = 0
     return Movement(
         direction=output,
         sent=sent,
@@ -284,19 +348,23 @@ def Router(
     cfg: Config,
     now: ac.u64,
     node: ac.u6,
-    cmd: Command,
+    packet: Packet,
+    rx_space: ac.u1,
     north: Edge,
     east: Edge,
     south: Edge,
     west: Edge,
-) -> tuple[Edge, Edge, Edge, Edge, Observation]:
-    inject, stalled = Packetizer(cfg, now, node, cmd, can_inject)
+) -> tuple[Edge, Edge, Edge, Edge, Observation, Segment]:
+    inject, stalled = Packetizer(cfg, now, node, packet, can_inject)
     local, can_inject, ql = Link(inject, take[0:1], cfg.depth, 1, now)
     n, rn, qn = Link(north.port, take[1:2], cfg.depth, cfg.hop, now)
     e, re, qe = Link(east.port, take[2:3], cfg.depth, cfg.hop, now)
     s, rs, qs = Link(south.port, take[3:4], cfg.depth, cfg.hop, now)
     w, rw, qw = Link(west.port, take[4:5], cfg.depth, cfg.hop, now)
-    sink, partial, receipt = Reassembler(cfg, node, now, delivered)
+    sink, partial, receipt, segment = Reassembler(
+        cfg, node, now, delivered, packet.replay
+    )
+    tail_space = packet.replay | rx_space
     req = Requests(
         local=route(node, local),
         north=route(node, n),
@@ -307,23 +375,24 @@ def Router(
     tails = ac.concat(
         w.flit.last, s.flit.last, e.flit.last, n.flit.last, local.flit.last
     )
-    gn = Arbiter(req, 1, north.space, cfg.policy, tails)
-    ge = Arbiter(req, 2, east.space, cfg.policy, tails)
-    gs = Arbiter(req, 3, south.space, cfg.policy, tails)
-    gw = Arbiter(req, 4, west.space, cfg.policy, tails)
-    gl = Arbiter(req, 5, sink, cfg.policy, tails)
+    gn = Arbiter(req, 1, north.space, cfg.policy, tails, 1)
+    ge = Arbiter(req, 2, east.space, cfg.policy, tails, 1)
+    gs = Arbiter(req, 3, south.space, cfg.policy, tails, 1)
+    gw = Arbiter(req, 4, west.space, cfg.policy, tails, 1)
+    gl = Arbiter(req, 5, sink, cfg.policy, tails, tail_space)
     take = Departures(gn, ge, gs, gw, gl)
     delivered = Crossbar(gl, local, n, e, s, w)
     space = ac.concat(sink, west.space, south.space, east.space, north.space, sink)
     obs = Observation(
+        offered=packet.command,
         completed=receipt,
         injected=inject,
         stall=stalled,
-        injection=observe(local, req.local, take[0:1], space),
-        north=observe(n, req.north, take[1:2], space),
-        east=observe(e, req.east, take[2:3], space),
-        south=observe(s, req.south, take[3:4], space),
-        west=observe(w, req.west, take[4:5], space),
+        injection=observe(local, req.local, take[0:1], space, tail_space),
+        north=observe(n, req.north, take[1:2], space, tail_space),
+        east=observe(e, req.east, take[2:3], space, tail_space),
+        south=observe(s, req.south, take[3:4], space, tail_space),
+        west=observe(w, req.west, take[4:5], space, tail_space),
         occupied=ql | qn | qe | qs | qw | partial,
     )
     return (
@@ -332,4 +401,5 @@ def Router(
         Edge(port=Crossbar(gs, local, n, e, s, w), space=rs),
         Edge(port=Crossbar(gw, local, n, e, s, w), space=rw),
         obs,
+        segment,
     )
