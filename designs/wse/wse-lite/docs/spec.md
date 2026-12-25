@@ -4,7 +4,17 @@ WSE-Lite 的核程序和通信计划共用一个 pyCircuit Mesh。默认 3×3 �
 
 ## 节点与状态归属
 
-[Node](../model/node.py) 连接 [Core](../model/core.py) 和一个 [Router](../model/flit.py)。Core 拥有指令存储、PC、八个 128 位寄存器、100 MiB SRAM、TX、RX、SHA 计数与订阅、SSA 事件状态。Router 拥有拆包、五个输入队列、出口仲裁、链路时延和按源重组的控制状态。
+[Node](../model/node.py) 连接以下独立模块，每个节点各有一份实例。
+
+| 模块 | 管理的状态和职责 |
+| --- | --- |
+| [Core](../model/core.py) | 取指、PC、八个 128 位寄存器、未完成指令的进度 |
+| [TX](../model/tx.py) | 保存两份待发 Tile 快照，尾片注入后释放对应槽位 |
+| [Router](../model/flit.py) | 拆包、五个输入队列、出口仲裁、链路时延、按源检查片序号 |
+| [RX](../model/rx.py) | 按源重组字节，缓存两个已完成的 Tile |
+| [LocalSRAM](../model/sram.py) | 100 MiB 同步存储，本地 STORE 和远端写回共用写端口 |
+| [SHA](../model/sha.py) | 保存跨行写回的剩余数据、四个计数器和对应的订阅 |
+| [SSA](../model/ssa.py) | 预留、通知和消费四个 SPR 事件 |
 
 ```text
 Core 执行 WRITE_NOTIFY → TX 快照 ──┐
@@ -29,11 +39,11 @@ Router 从 TX 头部拆出有效载荷为 1 到 64 B 的 Flit，按低字节优�
 
 ## 接收、写回与通知
 
-Router 按源跟踪片序号、累计长度和首片信息，将程序数据交给目的 Core。同源按序发送，固定 XY 路由保证同一源到同一目的核只需一个重组上下文。Core 为每个源独立保留 1 KiB，按片偏移重组真实字节，尾片与完整 Tile 入 RX 队列一起提交。RX 有两个 Tile 槽，满时阻止新的尾片接收。其他源的非尾片仍可推进其重组。
+Router 按源跟踪片序号、累计长度和首片信息，将程序数据交给目的节点的 RX。同源按序发送，固定 XY 路由保证同一源到同一目的核只需一个重组上下文。RX 为每个源独立保留 1 KiB，按片偏移重组真实字节，尾片与完整 Tile 入 RX 队列一起提交。RX 有两个 Tile 槽，满时阻止新的尾片接收。其他源的非尾片仍可推进其重组。
 
-Core 内的 SRAM 写回优先服务本地 STORE，然后处理 RX 或上一拍留下的跨行尾部。每拍最多写一行 1024 B，用字节掩码保留范围外的数据。只有完整 Tile 的最后一行提交时，SHA 才递增对应计数器，并在达到订阅阈值时更新 SSA 事件。
+LocalSRAM 优先处理本地 STORE。写端口空闲时调用 `SHA.writeback()`，由 SHA 续写跨行尾部或调用 `RX.receive()` 取出下一块 Tile。每拍最多写一行 1024 B，用字节掩码保留范围外的数据。只有完整 Tile 的最后一行提交时，SHA 才递增对应计数器，并在达到订阅阈值时更新 SSA 事件。
 
-因此网络尾片到达、SRAM 写回完成和程序 WAIT 返回是不同的观察点。等待程序应通过 SUBSCRIBE 与 WAIT 或 WAIT_ANY 建立可见性依赖。SHA 和 SSA 的状态与 RX、SRAM 都在 Core 内，指令等待期间仍可推进写回和通知。具体订阅规则见[通知语义](notifications.md)。
+因此网络尾片到达、SRAM 写回完成和程序 WAIT 返回是不同的观察点。等待程序应通过 SUBSCRIBE 与 WAIT 或 WAIT_ANY 建立可见性依赖。LocalSRAM 的写回 Rule 将最后一行写入、SHA 计数和满足条件的 SSA 通知一起提交。Core 等待期间，写回和通知仍可推进。具体订阅规则见[通知语义](notifications.md)。
 
 ## 程序依赖与 BSP
 
@@ -47,4 +57,4 @@ BSP 有八个槽，成员随程序装载。所有成员到达同一槽后同时�
 
 核程序在全部 Core HALT 时返回，不额外等待排空。报告包含 `network.pending_nodes`、`network.inflight_flits`、`network.incomplete_transfers` 和 `network.network_drained`，用于区分程序停机与通信完成。消费者在 HALT 前等待通知，才能保证所需数据已经写回。
 
-通信计划成功返回需要全部请求接收完成并清空网络状态。当前 `transfers` 输入描述长度与时刻，不提供应用数据，也不驱动 Core SRAM 写回或 SHA 通知。需要计算、接力和远端数据可见性的工作负载使用 `cores`，仍通过同一个 Router 和 Mesh。
+通信计划成功返回需要全部请求接收完成并清空网络状态。当前 `transfers` 输入描述长度与时刻，不提供应用数据，也不驱动 LocalSRAM 写回或 SHA 通知。需要计算、接力和远端数据可见性的工作负载使用 `cores`，仍通过同一个 Router 和 Mesh。

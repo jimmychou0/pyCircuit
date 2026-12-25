@@ -65,4 +65,4 @@ python3 scripts/run.py workloads/disjoint.json --out-dir .pycircuit_out/disjoint
 | `links.csv` | 全部 134 条有向链路的成功传输、有效字节、忙碌拍和利用率。仲裁落选和下游停收按等待的输入逐拍累加，可超过执行拍数。摘要另含本地出口等待 |
 | `trace.perfetto.json` | 加 `--trace` 导出请求、注入、源阻塞、仲裁落选、下游阻塞、逐跳传输和接收事件 |
 
-`transfers` 当前只提供通信描述符，检查片序号、有效字节、路径和整包完成，不提供应用数据或触发 Core 写回。需要真实数据、核计算、SHA 通知、BSP 和接力依赖时使用 `cores`。核程序的数据通过同一 Router 拆成 Flit，经相同的仲裁、链路和反压，到目的 Core 重组并写回。网络尾片到达不能单独证明 SRAM 数据已可见。
+`transfers` 当前只提供通信描述符，检查片序号、有效字节、路径和整包完成，不提供应用数据或触发 LocalSRAM 写回。需要真实数据、核计算、SHA 通知、BSP 和接力依赖时使用 `cores`。核程序的数据通过同一 Router 拆成 Flit，经相同的仲裁、链路和反压，由目的节点的 RX 重组并交给 LocalSRAM 写回。网络尾片到达不能单独证明 SRAM 数据已可见。

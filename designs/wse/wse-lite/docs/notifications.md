@@ -4,9 +4,9 @@
 
 ## 当前实现范围
 
-每个 [Core](../model/core.py) 拥有独立的 PC、寄存器、100 MiB 同步 SRAM、RX 队列、SHA 的四个 32 位累积计数器及订阅表、SSA 的四个 SPR 事件状态。
-WriteNotify 在本地 TX 接收快照后返回。Router 将真实数据拆为 Flit，通过 XY 路由送往目的 Core。Core 按源重组完整 Tile 后放入 RX，RX 满时对尾片施加反压。
-每次程序写入携带 1 至 1024 字节，每片有效载荷由硬件配置决定。Core 写回优先服务本地 STORE，每拍最多写一行 1024 B，最后一行写入与 SHA 计数递增同拍生效。SHA 达到阈值后更新 SSA，供指令等待和消费。具体模型边界见[模型规格](spec.md)。
+每个 [Node](../model/node.py) 中，[Core](../model/core.py) 维护 PC 和寄存器，[SHA](../model/sha.py) 维护四个 32 位累积计数器及订阅表，[SSA](../model/ssa.py) 维护四个 SPR 事件。
+WriteNotify 在本地 TX 接收快照后返回。Router 将真实数据拆为 Flit，通过 XY 路由送往目的节点。RX 按源重组完整 Tile 后放入接收队列，RX 满时对尾片施加反压。
+每次程序写入携带 1 至 1024 字节，每片有效载荷由硬件配置决定。LocalSRAM 写回优先服务本地 STORE，每拍最多写一行 1024 B，最后一行写入与 SHA 计数递增同拍生效。SHA 达到阈值后更新 SSA，供指令等待和消费。具体模型边界见[模型规格](spec.md)。
 
 ## 接口与完成条件
 

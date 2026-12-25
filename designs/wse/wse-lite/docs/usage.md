@@ -139,8 +139,8 @@ BSP 对齐组内程序进度。网络和写回在等待期间继续推进，写�
 - `execute` 用本地 PC 取指。SPR 等待、BSP 等待或发送队列无空位时保持 PC。
 - `WriteNotify` 将真实数据保存到 TX 快照。Router 逐片注入，尾片成功注入后释放快照。
 - Router 按 XY 选路，各出口独立仲裁。输入槽位、链路时延和接收节奏使用同一组运行时硬件参数。
-- Core 按源重组接收数据，完整 Tile 进入 RX。RX 满时阻止接收尾片，反压沿链路传回发送端。
-- Core 内的写回优先处理 STORE，每拍最多写一行 1024 B。最后一行提交时 SHA 递增计数并更新 SSA 事件。
+- RX 按源重组接收数据，完整 Tile 进入接收队列。RX 满时阻止接收尾片，反压沿链路传回发送端。
+- LocalSRAM 写回优先处理 STORE，每拍最多写一行 1024 B。最后一行提交时 SHA 递增计数并更新 SSA 事件。
 
 运行 `bash scripts/test.sh` 会构建 Mesh、执行 JSON 负载回归，再独立检查[Flit Router 和 BSP 时序](../scripts/bench.py)。
 

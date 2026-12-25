@@ -6,6 +6,11 @@ from wse.model.bsp import BspRequest
 from wse.model.core import Core
 from wse.model.flit import Command, Config, Edge, Observation, Packet, Router
 from wse.model.isa import ProgramWord
+from wse.model.rx import Receiver
+from wse.model.sha import SHA
+from wse.model.sram import LocalSRAM
+from wse.model.ssa import SSA
+from wse.model.tx import Transmitter
 
 
 @ac.struct
@@ -41,25 +46,30 @@ def Node(
     south: Edge,
     west: Edge,
 ) -> tuple[Edge, Edge, Edge, Edge, NodeState, BspRequest]:
-    core, head, room, bsp = Core(
-        stimulus.program, now, node, network.injected, segment, bsp_start
-    )
+    program = stimulus.program
+    tx = Transmitter(now, node, network.injected)
+    head, latest, tx_pending = tx
+    rx = Receiver(segment)
+    ssa = SSA()
+    sha = SHA(rx, sub, ssa)
+    sram = LocalSRAM(program.loading, store, sha)
+    core, store, sub, bsp = Core(program, tx, sha, sram, ssa, bsp_start)
 
     replay = Packet(command=stimulus.command, tile=head.tile, replay=1)
     packet = replay if stimulus.replay else head
     n, e, s, w, network, segment = Router(
-        cfg, now, node, packet, room, north, east, south, west
+        cfg, now, node, packet, rx < 2, north, east, south, west
     )
 
     state = NodeState(
         pc=core.pc,
         halted=core.halted,
         regs=core.regs,
-        counts=core.counts,
+        counts=sha.counts,
         bsp_ready=bsp.ready,
         network=network,
         opcode=core.opcode,
-        pending=core.pending,
-        latest=core.latest,
+        pending=tx_pending | (rx != 0) | sha.partial,
+        latest=latest,
     )
     return n, e, s, w, state, bsp

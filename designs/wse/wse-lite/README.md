@@ -1,8 +1,8 @@
 # WSE-Lite Mesh
 
-WSE-Lite 用同一个 pyCircuit Mesh 执行核程序和通信计划。每个 Node 连接一个 Core 和一个 Flit Router，支持 3×3 和 5×8 两种规模。`cores` 装载核程序，`transfers` 提供定时通信请求，两种输入共用 [驱动](scripts/run.py)、[C++ Host](scripts/host.cpp)、拆包、路由、仲裁和链路模型。
+WSE-Lite 用同一个 pyCircuit Mesh 执行核程序和通信计划。每个 Node 连接独立的 Core、TX、Flit Router、RX、LocalSRAM、SHA 和 SSA，支持 3×3 和 5×8 两种规模。`cores` 装载核程序，`transfers` 提供定时通信请求，两种输入共用 [驱动](scripts/run.py)、[C++ Host](scripts/host.cpp)、拆包、路由、仲裁和链路模型。
 
-核程序发送的真实数据逐片经过网络。目的 Core 重组 Tile，通过 RX 队列写入本地 SRAM，最后一行提交时由 Core 内的 SHA 递增计数并通知 SSA。等待或停机的核仍可转发和接收数据。
+核程序发送的真实数据逐片经过网络。目的节点的 RX 重组 Tile，LocalSRAM 按行写回。提交最后一行时，SHA 递增计数，达到订阅阈值后通知 SSA。等待或停机的核仍可转发和接收数据。
 
 ## 快速运行
 
@@ -20,7 +20,7 @@ python3 scripts/run.py workloads/bsp.json
 
 ## 5×8 Mesh
 
-3×3 节点编号为 `3 * y + x`，5×8 为 `8 * y + x`。两种规模使用相同的 Core、Router 和 BSP 语义。每个 Core 有 100 MiB 同步 SRAM，行宽为 1024 B。
+3×3 节点编号为 `3 * y + x`，5×8 为 `8 * y + x`。两种规模使用相同的 Core、Router 和 BSP 语义。每个节点有 100 MiB 同步 SRAM，行宽为 1024 B。
 
 ```bash
 bash scripts/build.sh mesh_5x8
