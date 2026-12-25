@@ -1,5 +1,7 @@
 # WSE-Lite 模型规格
 
+本文描述 `cores` 核程序。使用 `transfers` 评估通信计划时，请参阅 [40 核 Flit 级 NoC](flit.md)。
+
 从整张 Mesh 开始，沿着一块 Tile 的传输路径，看生产者如何发送、消费者如何写回并唤醒等待指令。
 
 ## 1. WSE-Lite 整体架构

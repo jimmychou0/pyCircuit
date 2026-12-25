@@ -1,14 +1,16 @@
-"""Check Link timing and BSP broadcasts independently of the Mesh."""
+"""Check the Flit router, Tile link and BSP independently of the Mesh."""
 
 # ruff: noqa: F823, N802 -- captured state and System name.
 import pycircuit as ac
 from wse.model.bsp import BspRequest, BspSync, combine
 from wse.model.router import Link, Tile
+from wse.scripts.flit_bench import CheckFlitRouter
 
 
 # ndf: verifies=WSE-VER-004
 @ac.system
 def Exercise():
+    CheckFlitRouter()
     tick: ac.u8 = 0
     # Exercise one Link every cycle, independently of Router input rotation.
     link = Link()

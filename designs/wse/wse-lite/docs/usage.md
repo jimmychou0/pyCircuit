@@ -1,5 +1,7 @@
 # WSE-Lite 负载与仿真
 
+本文描述 `cores` 核程序。使用 `transfers` 评估通信计划时，请参阅 [40 核 Flit 级 NoC](flit.md)。
+
 以下命令均在 `designs/wse/wse-lite` 目录中运行。首次运行前按[构建说明](../README.md#快速运行)构建仿真器。
 
 ## 运行九核示例

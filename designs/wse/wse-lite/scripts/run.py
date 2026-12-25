@@ -1,4 +1,4 @@
-"""Run a WSE-Lite program on the 3×3 or 5×8 mesh."""
+"""Run a WSE-Lite core program or a 40-core Flit communication plan."""
 
 import argparse
 import json
@@ -139,8 +139,14 @@ def bsp_memberships(config, nodes, count):
 
 
 # ndf: implements=WSE-SPEC-006
-def run(path, sim, limit):
+def run(path, sim, limit, *, hardware=None, out_dir=None, trace=False):
     doc = json.loads(path.read_text())
+    if isinstance(doc, dict) and "transfers" in doc:
+        from traffic import run_traffic
+
+        return run_traffic(path, doc, sim, limit, hardware, out_dir, trace)
+    if hardware is not None or out_dir is not None or trace:
+        raise ValueError("hardware and report options require a transfers plan")
     if not isinstance(doc, dict) or doc.keys() - {"cores", "bsp_groups"}:
         raise ValueError("expected cores and optional bsp_groups")
     cores = doc.get("cores")
@@ -187,9 +193,19 @@ if __name__ == "__main__":
     parser.add_argument("program", type=Path)
     parser.add_argument("--sim", type=Path)
     parser.add_argument("--max-cycles", type=int)
+    parser.add_argument("--hardware", type=Path, help="Flit hardware parameter JSON")
+    parser.add_argument("--out-dir", type=Path, help="Flit statistics output directory")
+    parser.add_argument("--trace", action="store_true", help="include a Perfetto trace")
     options = parser.parse_args()
     try:
-        result = run(options.program, options.sim, options.max_cycles)
+        result = run(
+            options.program,
+            options.sim,
+            options.max_cycles,
+            hardware=options.hardware,
+            out_dir=options.out_dir,
+            trace=options.trace,
+        )
         print(json.dumps(result, indent=2))
     except (ValueError, OSError) as error:
         parser.error(str(error))
