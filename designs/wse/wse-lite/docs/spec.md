@@ -27,6 +27,8 @@ Core 执行 WAIT ← SSA ← SHA ← SRAM 掩码写回 ← RX 队列 ← 按源�
 
 程序发送和外部请求在 Node 选择 Router 的输入。每个节点只有一个 Router，外部请求与核程序使用相同的 Flit 队列和链路。Mesh 汇总所有 Core 的 BSP 请求，由共享 BspSync 放行。
 
+TX 和 RX 是核程序的适配模块。各两个 Tile 槽沿用原模型的本地队列容量，按源预留的重组空间是模拟真实数据的实现选择。这些参数尚未得到硬件确认。通信计划回放直接使用 Router 的拆包和按源接收逻辑，绕过上述 Tile 缓冲。Router 的 Flit FIFO 深度由 `input_depth` 独立设置。
+
 ## 发送与反压
 
 `WRITE_NOTIFY` 将寄存器数据或本地 SRAM 数据保存为完整 Tile 快照，进入 TX 后完成本地指令。寄存器源最多 16 B，SRAM 源最多 1024 B。源读取和 TX 满造成的等待保持当前指令，已经取得的快照在等待期间保留。

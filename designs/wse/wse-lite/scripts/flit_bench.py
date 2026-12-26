@@ -88,6 +88,8 @@ def CheckFlitRouter():
 
     @ac.rule
     def check_delivery() -> None:
+        if tick == 0:
+            assert ~obs.occupied, "reset clears queued and partially received Flits"
         assert obs.north.sent == ((tick == 2) | (tick == 6)), "wrong delivery cycle"
         assert obs.north.blocked == ((tick == 4) | (tick == 5)), "RX stall"
         assert obs.completed.valid == (tick == 6), "tail completes once"

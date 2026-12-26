@@ -1,6 +1,7 @@
 """Run a WSE-Lite core program or a 40-core Flit communication plan."""
 
 import argparse
+import hashlib
 import json
 from itertools import zip_longest
 from pathlib import Path
@@ -138,9 +139,14 @@ def bsp_memberships(config, nodes, count):
 
 # ndf: implements=WSE-SPEC-006
 def run(path, sim, limit, *, hardware=None, out_dir=None, trace=False):
-    doc = json.loads(path.read_text())
+    # The scheduler can reuse this path while the simulation is in progress.
+    content = path.read_bytes()
+    input_sha256 = hashlib.sha256(content).hexdigest()
+    doc = json.loads(content)
     if isinstance(doc, dict) and "transfers" in doc:
-        return run_traffic(path, doc, sim, limit, hardware, out_dir, trace)
+        return run_traffic(
+            path, doc, sim, limit, hardware, out_dir, trace, input_sha256
+        )
     if not isinstance(doc, dict) or doc.keys() - {"cores", "bsp_groups"}:
         raise ValueError("expected cores and optional bsp_groups")
     cores = doc.get("cores")
@@ -182,6 +188,7 @@ def run(path, sim, limit, *, hardware=None, out_dir=None, trace=False):
         trace,
         None,
         config,
+        input_sha256=input_sha256,
         nodes=len(streams),
         logical_nodes=nodes,
     )

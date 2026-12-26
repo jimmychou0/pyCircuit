@@ -448,6 +448,7 @@ def execute(
     requests,
     hardware,
     *,
+    input_sha256,
     nodes=40,
     logical_nodes=None,
 ):
@@ -469,6 +470,21 @@ def execute(
             for source in (path, hardware_path, sim)
         ):
             raise ValueError("report output would replace an input file")
+
+    # A concurrent rebuild must not attach a different binary to this result.
+    def simulator_version():
+        info = sim.stat()
+        return (
+            info.st_dev,
+            info.st_ino,
+            info.st_size,
+            info.st_mtime_ns,
+            info.st_ctime_ns,
+        )
+
+    sim = sim.absolute()
+    version = simulator_version()
+    simulator_sha256 = hashlib.sha256(sim.read_bytes()).hexdigest()
     result = subprocess.run([sim], input=data, text=True, capture_output=True)
     if result.returncode:
         diagnostics = []
@@ -486,6 +502,8 @@ def execute(
         raise ValueError(
             "\n".join(diagnostics) or f"simulator exited {result.returncode}"
         )
+    if simulator_version() != version:
+        raise ValueError("simulator changed during execution")
     summary, transfers, links, events = reports(
         result.stdout, requests, hardware, trace, nodes=nodes
     )
@@ -494,8 +512,8 @@ def execute(
         summary["cores"] = {
             str(i): physical[str(node)] for i, node in enumerate(logical_nodes)
         }
-    summary["input_sha256"] = hashlib.sha256(path.read_bytes()).hexdigest()
-    summary["simulator_sha256"] = hashlib.sha256(sim.read_bytes()).hexdigest()
+    summary["input_sha256"] = input_sha256
+    summary["simulator_sha256"] = simulator_sha256
     if out_dir is not None:
         write_reports(out_dir, summary, transfers, links, events, trace)
     return summary
@@ -511,7 +529,7 @@ def header(replay, hardware, limit, count, trace):
     )
 
 
-def run_traffic(path, doc, sim, limit, hardware_path, out_dir, trace):
+def run_traffic(path, doc, sim, limit, hardware_path, out_dir, trace, input_sha256):
     hardware = hardware_config(hardware_path)
     requests = validate_plan(doc, hardware)
     limit = integer(
@@ -534,4 +552,14 @@ def run_traffic(path, doc, sim, limit, hardware_path, out_dir, trace):
             )
             + "\n"
         )
-    return execute(path, sim, data, hardware_path, out_dir, trace, requests, hardware)
+    return execute(
+        path,
+        sim,
+        data,
+        hardware_path,
+        out_dir,
+        trace,
+        requests,
+        hardware,
+        input_sha256=input_sha256,
+    )

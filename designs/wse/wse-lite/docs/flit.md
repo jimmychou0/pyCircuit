@@ -4,10 +4,9 @@
 
 ## 比较通信计划
 
-在 `designs/wse/wse-lite` 下构建同一份 5×8 Mesh，再运行[共享链路](../workloads/shared.json)和[分离链路](../workloads/disjoint.json)计划。
+按[构建与运行说明](../README.md)准备 5×8 Mesh。在 `designs/wse/wse-lite` 下用同一个可执行文件运行[共享链路](../workloads/shared.json)和[分离链路](../workloads/disjoint.json)计划。
 
 ```bash
-bash scripts/build.sh mesh_5x8
 python3 scripts/run.py workloads/shared.json --out-dir .pycircuit_out/shared --trace
 python3 scripts/run.py workloads/disjoint.json --out-dir .pycircuit_out/disjoint --trace
 ```
@@ -46,8 +45,8 @@ python3 scripts/run.py workloads/disjoint.json --out-dir .pycircuit_out/disjoint
 | `payload_bytes_per_flit` | 64 | 每片 1 到 64 B，计划中同名字段必须一致。头尾信息按旁带传输 |
 | `input_depth` | 2 | 每个方向和本地注入各 1 到 8 个槽，包含在途片。拍初已满时，同拍出队也不接受新片 |
 | `hop_cycles` | 1 | 物理链路接受到下一跳可申请出口的间隔，1 到 255 拍。本地注入到首次申请固定 1 拍 |
-| `inject_interval` | 1 | 同一源两次成功注入的最小拍距，1 到 255。包内取它和计划间隔的较大值 |
-| `eject_interval` | 1 | 每核两次成功接收的最小拍距，1 到 255。停收可逐跳反压到源 |
+| `inject_interval` | 1 | 同一源两次成功注入的最小拍距，1 到 255。跨包也生效，包内取它和计划间隔的较大值 |
+| `eject_interval` | 1 | 同一目的端两次成功接收的最小拍距，1 到 255。跨包也生效，停收可逐跳反压到源 |
 | `arbitration` | `round_robin` | 逐片轮询。也可设 `fixed` 固定优先级，或 `packet_round_robin` 锁定出口至尾片，包内空拍也保留 |
 
 [Mesh](../model/mesh_5x8.py) 连接 40 个 [Router](../model/flit.py)，共 134 条单向链路。固定先 X 后 Y，无多播，每方向每拍最多一片。每个输入只有一个 FIFO。五个出口独立仲裁，输入优先级初始为本地、北、东、南、西，轮询只在成功传输后更新。改变载荷宽度不会增加每拍可并发的片数。链路的 `Port.valid` 表示本拍实际传送一片，反向的 `Edge.space` 表示接收端的链路槽位尚有剩余。链路用带到达拍的槽位表建模，以便在运行时改变容量和延迟。无竞争、默认配置下，首片在拍 s 注入，经过 H 跳，首片在 s+H+1 接收，连续 F 片的尾片在 s+H+F 接收。
@@ -58,6 +57,8 @@ python3 scripts/run.py workloads/disjoint.json --out-dir .pycircuit_out/disjoint
 
 指定 `--out-dir DIR` 保存报告。为不同方案使用独立目录。只用本次成功返回的结果排名。默认上限为 100 万拍，可用 `--max-cycles N` 调整。超时时进程失败并报告未完成的 ID、收发片数、最后进展拍及截止拍仍受阻的各片及出口。
 
+`input_sha256` 来自本次解析的原始 JSON 字节。运行期间用同名文件写入下一份计划，不会改变本次摘要。`simulator_sha256` 在启动前计算。若驱动检测到可执行文件在运行期间发生替换或修改，本次运行失败并保留已有报告。
+
 | 文件 | 观察内容 |
 | --- | --- |
 | `summary.json` | 硬件参数、输入与可执行文件 SHA-256、收发量、逐跳流量和最晚完成的全部 ID。`execution_cycles` 为最后接收拍加一，`active_cycles` 扣除初始空闲 |
@@ -65,4 +66,4 @@ python3 scripts/run.py workloads/disjoint.json --out-dir .pycircuit_out/disjoint
 | `links.csv` | 全部 134 条有向链路的成功传输、有效字节、忙碌拍和利用率。仲裁落选和下游停收按等待的输入逐拍累加，可超过执行拍数。摘要另含本地出口等待 |
 | `trace.perfetto.json` | 加 `--trace` 导出请求、注入、源阻塞、仲裁落选、下游阻塞、逐跳传输和接收事件 |
 
-`transfers` 当前只提供通信描述符，检查片序号、有效字节、路径和整包完成，不提供应用数据或触发 LocalSRAM 写回。需要真实数据、核计算、SHA 通知、BSP 和接力依赖时使用 `cores`。核程序的数据通过同一 Router 拆成 Flit，经相同的仲裁、链路和反压，由目的节点的 RX 重组并交给 LocalSRAM 写回。网络尾片到达不能单独证明 SRAM 数据已可见。
+`transfers` 直接把请求送入拆包器，接收端检查片序号、长度和整包完成。回放不占用核侧 TX 和 RX 的 Tile 槽位，不触发 SRAM 写回。源端等待前一包计入 `source_queue_cycles`，已到注入时刻但 FIFO 满计入 `inject_stall_cycles`。两笔同源请求排队与多个输入争用同一出口应分开分析。

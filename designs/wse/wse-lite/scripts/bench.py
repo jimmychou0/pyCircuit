@@ -7,7 +7,68 @@ from wse.scripts.flit_bench import CheckFlitRouter
 
 
 # ndf: verifies=WSE-VER-004
-@ac.system
+@ac.system(
+    samples=(
+        # Five rising edges leave a partial packet and three occupied inputs.
+        (0, 0),
+        (1, 0),
+        (0, 0),
+        (1, 0),
+        (0, 0),
+        (1, 0),
+        (0, 0),
+        (1, 0),
+        (0, 0),
+        (1, 0),
+        (0, 1),
+        (1, 1),
+        # Reset restarts the stimulus and DUT. Run the complete scenario.
+        (0, 0),
+        (1, 0),
+        (0, 0),
+        (1, 0),
+        (0, 0),
+        (1, 0),
+        (0, 0),
+        (1, 0),
+        (0, 0),
+        (1, 0),
+        (0, 0),
+        (1, 0),
+        (0, 0),
+        (1, 0),
+        (0, 0),
+        (1, 0),
+        (0, 0),
+        (1, 0),
+        (0, 0),
+        (1, 0),
+        (0, 0),
+        (1, 0),
+        (0, 0),
+        (1, 0),
+        (0, 0),
+        (1, 0),
+        (0, 0),
+        (1, 0),
+        (0, 0),
+        (1, 0),
+        (0, 0),
+        (1, 0),
+        (0, 0),
+        (1, 0),
+        (0, 0),
+        (1, 0),
+        (0, 0),
+        (1, 0),
+        (0, 0),
+        (1, 0),
+        (0, 0),
+        (1, 0),
+        (0, 0),
+        (1, 0),
+    )
+)
 def Exercise():
     CheckFlitRouter()
     tick: ac.u8 = 0

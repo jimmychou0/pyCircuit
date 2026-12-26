@@ -1,12 +1,16 @@
 """Verify runtime plans on the prebuilt 40-core Flit mesh with independent oracles."""
 
 import csv
+import hashlib
 import json
 import subprocess
 import sys
 import tempfile
 from collections import Counter
 from pathlib import Path
+from unittest.mock import patch
+
+from run import run as run_workload
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -220,6 +224,56 @@ def verify_timing_and_source_order():
     )
 
 
+def verify_input_snapshot():
+    # A scheduler may write the next candidate to the same path during a run.
+    with tempfile.TemporaryDirectory(prefix="wse-plan-") as directory:
+        path = Path(directory) / "plan.json"
+        original = json.dumps(plan([transfer("first", 0, 1, size=1)])).encode()
+        path.write_bytes(original)
+        launch = subprocess.run
+
+        def submit_next(*args, **kwargs):
+            path.write_text(json.dumps(plan([transfer("next", 0, 1, start=87)])))
+            return launch(*args, **kwargs)
+
+        with patch("subprocess.run", submit_next):
+            summary = run_workload(path, sim=None, limit=10)
+        assert summary["critical_transfers"] == ["first"]
+        assert summary["input_sha256"] == hashlib.sha256(original).hexdigest()
+
+
+def verify_packet_spacing_and_contention():
+    # Two one-Flit packets share a source. A free one-hop path takes two
+    # cycles. With eject_interval=4 the second packet waits at cycles 3..5.
+    pair = plan([transfer(name, 0, 1, size=1) for name in ("first", "second")])
+    for hardware, inject, receive, blocked in (
+        ({}, 1, 3, 0),
+        ({"inject_interval": 3}, 3, 5, 0),
+        ({"eject_interval": 4}, 1, 6, 3),
+    ):
+        summary, rows, _, _ = run(pair, hardware)
+        for name, sent, arrived in (("first", 0, 2), ("second", inject, receive)):
+            assert int(rows[name]["first_inject_cycle"]) == sent, rows[name]
+            assert int(rows[name]["last_receive_cycle"]) == arrived, rows[name]
+        assert summary["source_queue_cycles"] == 1
+        assert summary["arbitration_wait_cycles"] == 0
+        assert summary["downstream_block_cycles"] == blocked
+
+    # At cycle 2 the west and local inputs of Router 2 both request 2 -> 3.
+    competing = plan(
+        [transfer("west", 1, 6, size=32), transfer("local", 2, 6, size=32, start=1)]
+    )
+    summary, _, links, _ = run(competing)
+    assert summary["source_queue_cycles"] == 0
+    assert summary["arbitration_wait_cycles"] == 1
+    assert [
+        (int(row["src_core"]), int(row["dst_core"]))
+        for row in links
+        if int(row["arbitration_wait_cycles"])
+    ] == [(2, 3)]
+    print("PASS: cross-packet spacing, source queuing and output contention")
+
+
 def verify_hardware_and_backpressure():
     document = plan([transfer("message", 0, 18, size=65)], width=32)
     base, rows, _, _ = run(document, {"payload_bytes_per_flit": 32})
@@ -259,5 +313,7 @@ def verify_all_nodes():
 if __name__ == "__main__":
     verify_placement_and_trace()
     verify_timing_and_source_order()
+    verify_input_snapshot()
+    verify_packet_spacing_and_contention()
     verify_hardware_and_backpressure()
     verify_all_nodes()
