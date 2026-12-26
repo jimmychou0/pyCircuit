@@ -3,8 +3,9 @@
 # ruff: noqa: F823, N802 -- captured state and WSE module name.
 import pycircuit as ac
 from wse.model.isa import bit_offset, row_space
-from wse.model.router import LocalFIFO, Tile
 from wse.model.ssa import SSA
+from wse.model.rx import Receiver
+from wse.model.tile import Tile
 
 
 @ac.struct
@@ -20,11 +21,17 @@ class SubscribeRequest:
     slot: Subscription
 
 
+@ac.struct
+class WritebackState:
+    counts: ac.table[4, ac.u32]
+    partial: ac.u1
+
+
 @ac.module
-def SHA(rx: LocalFIFO, sub: SubscribeRequest, ssa: SSA) -> ac.table[4, ac.u32]:
-    tile: Tile = Tile(x=0, y=0, dst=0, data=0, length=0, counter=0)
+def SHA(rx: Receiver, sub: SubscribeRequest, ssa: SSA) -> WritebackState:
+    tile: Tile = 0
     counts: ac.table[4, ac.u32] = 0
-    slots: ac.table[4, Subscription] = Subscription()
+    slots: ac.table[4, Subscription] = 0
 
     @ac.method
     def Subscribe() -> ac.u1:
@@ -56,4 +63,4 @@ def SHA(rx: LocalFIFO, sub: SubscribeRequest, ssa: SSA) -> ac.table[4, ac.u32]:
             tile.length = 0
         return request
 
-    return counts
+    return WritebackState(counts=counts, partial=tile.length != 0)

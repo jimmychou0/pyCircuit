@@ -1,66 +1,57 @@
-# WSE-Lite Mesh
+# WSE-Lite Flit 级 NoC 仿真
 
-默认的 [3×3 Mesh](model/mesh_3x3.py) 连接九个自主取指的 [Node](model/node.py)。每个节点有独立的 [Router](model/router.py)，核等待或停机时仍可转发 Tile。
-节点编号为 `3 * y + x`，水平方向为 X，竖直方向为 Y。每条单向 Link 的带宽为 64 B/cycle，每个节点有 100 MiB 同步 SRAM，行宽为 1024 B。
+用 `transfers` 回放编译器给出的通信计划，比较同一张 5×8 Mesh 上不同放置和发流时刻的影响。输入指定物理源、目的、字节数和最早注入拍。网络逐拍计算每个 Flit 的路径、等待和接收时刻。主要比较指标是所有包中最晚的接收拍。
 
-```text
-0 (0,0) ⇄ 1 (1,0) ⇄ 2 (2,0)
-   ↕         ↕         ↕
-3 (0,1) ⇄ 4 (1,1) ⇄ 5 (2,1)
-   ↕         ↕         ↕
-6 (0,2) ⇄ 7 (1,2) ⇄ 8 (2,2)
-```
+## 运行 40 核通信计划
 
-所有 Router 都有本地、北、南、东、西五组收发端口。节点间共有 24 条单向链路，边界上没有邻居的端口连接空闲 Link。
-每跳按 Tile 的有效长度占用链路 1 到 16 拍。接收端按行写回。SHA 在最后一行提交时更新本地计数器，达到目标后通知 SSA。
-
-## 目录
-
-| 目录 | 内容 |
-| --- | --- |
-| [workloads/](workloads/) | [双核 Copy](workloads/copy.json)、[九核 Mesh 变长传输](workloads/mesh.json)、[两轮 BSP 同步](workloads/bsp.json) |
-| [docs/](docs/) | [使用指南与指令格式](docs/usage.md)、[Mesh 规格](docs/spec.md)、[订阅与通知](docs/notifications.md) |
-| [model/](model/) | [指令定义](model/isa.py)、[Core](model/core.py)、[LocalSRAM](model/sram.py)、[Node](model/node.py)、[SHA 写回与订阅](model/sha.py)、[SSA 与 SPR 事件寄存器](model/ssa.py)、[Router 与 Link](model/router.py)、[BSP 同步单元](model/bsp.py)、[Mesh](model/mesh_3x3.py) |
-| [scripts/](scripts/) | 构建脚本、运行时驱动、行为级 C++ 仿真和回归检查 |
-
-## 快速运行
-
-按[安装说明](../../../docs/getting-started/installation.md)从当前仓库构建 pyCircuit SDK。
-构建需要 Python 3.11+、CMake 3.25+、Ninja 和 C++20。SDK 默认在仓库的
-`.pycircuit_out/install`，也可用 `PYC_TOOLCHAIN_ROOT` 指定绝对路径。
+在 `designs/wse/wse-lite` 下运行。已有可执行文件时直接换 JSON 即可。`--sim` 默认指向 `.pycircuit_out/mesh_5x8/wse-mesh`。下面的例子采用 dev 上验证过的 16 MiB 进程栈，设置仅在子 Shell 内生效。
 
 ```bash
-cd designs/wse/wse-lite
-bash scripts/build.sh
-python3 scripts/run.py workloads/copy.json
-python3 scripts/run.py workloads/mesh.json
-python3 scripts/run.py workloads/bsp.json
+(
+  ulimit -s 16384
+  python3 scripts/run.py workloads/shared.json --out-dir .pycircuit_out/shared --trace
+  python3 scripts/run.py workloads/disjoint.json --out-dir .pycircuit_out/disjoint --trace
+  python3 scripts/verify_flit.py
+)
 ```
 
-仿真器为九个节点共分配 900 MiB SRAM。三份 JSON 共用同一仿真器。修改程序或 BSP 分组后可直接重新运行。
-九核示例中，核 0、3、6 向核 8 发送五个 Tile。核 8 等到 C1 达到 5 后读回数据，R1、R2 分别为 42 和 99。
-[BSP 示例](docs/usage.md#bsp-组同步)中，核 0 和核 8 在同一槽会合两次，核 8 最后读回 42。等待期间 Router 和写回继续推进。
+两份计划都传输两块 1 KiB 数据。先比较 `summary.json` 中的 `execution_cycles`，再通过 `links.csv` 和 Perfetto 检查共享链路 2→10 上的竞争。输入、输出及 `--hardware` 的配置见[通信计划指南](docs/flit.md)。硬件参数是待校准的模型假设，比较方案时应保持参数和二进制一致。
 
-## 5×8 Mesh
+## 网络边界
 
-[5×8 模型](model/mesh_5x8.py) 按 `8 * y + x` 编号。[40 核负载](workloads/mesh_5x8.json) 中，核 i 每轮向核 `39 - i` 发送一个 1 KiB SRAM Tile，等待对端写回，共 50 轮。两种 Mesh 使用相同的八槽 BSP 语义，`bsp_groups` 沿用各自的核编号。
+```text
+transfers ───────────┐
+                     ├─→ 拆包 → 注入 FIFO → XY Mesh → 按源检查片序号和长度 → 尾片接收事件
+cores → TX 快照 ─────┘                                  │
+                                                       └─→ RX 重组数据 → SRAM 写回与通知
+```
+
+两种输入共用 [Node](model/node.py) 中的同一个 [Router](model/flit.py)。回放只传通信描述符，接收节奏由 `eject_interval` 控制。TX 快照和 RX 完整 Tile 队列用于对接现有核程序，其容量不参与通信计划回放。网络接收事件只表示目的端已收齐一包。
+
+本地 LOAD 和 STORE 不产生跨核流量。远端读的请求与响应、远端写的数据由外部流量源按协议分别提供。回放不会按请求到达时间自动生成响应，也不会推导计算依赖。若调用者只提供给定时刻的数据包，结果仅覆盖这些数据包。
+
+## 从源码构建
+
+需要 Python 3.11+、CMake 3.25+、Ninja 和 C++20。按[安装说明](../../../docs/getting-started/installation.md)准备 SDK。默认安装位置为仓库的 `.pycircuit_out/install`，也可以用 `PYC_TOOLCHAIN_ROOT` 指向已安装的 SDK。
+
+40 核构建依赖 pyCircuit [#463](https://github.com/PTO-ISA/pyCircuit/issues/463)、[#464](https://github.com/PTO-ISA/pyCircuit/issues/464) 和 [#465](https://github.com/PTO-ISA/pyCircuit/issues/465)。dev 验证使用基于 `86085c55` 并含 `42ad157d`、`4417ac1b` 的 SDK。当前 [SDK 锁定文件](pycircuit.lock.json) 仅记录基础版本。等待上游支持期间，请使用已有验证环境。dev 的 40 核可执行文件用 Clang `-O0` 构建，默认 8 MiB 栈不足，标准 Release 构建仍待验证。
+
+具备上述编译器支持后，可按以下入口构建默认 Release 版本。
 
 ```bash
 bash scripts/build.sh mesh_5x8
-python3 scripts/run.py workloads/mesh_5x8.json
-python3 scripts/verify.py --mesh-5x8
 ```
 
-## 验证
+## 核程序集成验证
 
-在 `designs/wse/wse-lite` 下运行以下命令。
+`cores` 用于验证真实数据、写回、通知和 BSP。3×3 用例可用下列命令运行。40 核程序使用 `python3 scripts/verify.py --mesh-5x8`。核程序停机时可能仍有数据在途，应同时检查 `network.network_drained`。
 
 ```bash
-# 检查运行时负载，需要先执行 scripts/build.sh
+bash scripts/build.sh
+python3 scripts/run.py workloads/copy.json
+python3 scripts/run.py workloads/relay.json --out-dir .pycircuit_out/relay --trace
+python3 scripts/run.py workloads/bsp.json
 python3 scripts/verify.py
-
-# 构建并运行 JSON 负载回归和独立 Link、BSP 时序检查
-bash scripts/test.sh
 ```
 
-[旧版备份](../wse-lite-backup/README.md)保留 5×8 Mesh 和原有工作负载。
+[模型规格](docs/spec.md)说明各模块的职责和完成条件。[使用指南](docs/usage.md)和[通知语义](docs/notifications.md)说明核侧用例。`bash scripts/test.sh` 构建并检查 3×3 核程序和独立 Router/BSP 场景。

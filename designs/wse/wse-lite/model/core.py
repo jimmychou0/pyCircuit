@@ -22,15 +22,17 @@ from wse.model.isa import (
     bit_offset,
     row_space,
 )
-from wse.model.router import LocalFIFO, Tile
 from wse.model.sha import SHA, SubscribeRequest, Subscription
 from wse.model.sram import LocalSRAM, Store
 from wse.model.ssa import SSA
+from wse.model.tile import Tile
+from wse.model.tx import Transmitter
 
 
 @ac.struct
 class CoreState:
     pc: ac.u5
+    opcode: ac.u4
     halted: ac.u1
     regs: ac.table[8, ac.bits[128]]
 
@@ -38,7 +40,7 @@ class CoreState:
 @ac.module
 def Core(
     program: ProgramWord,
-    tx: LocalFIFO,
+    tx: Transmitter,
     sha: SHA,
     sram: LocalSRAM,
     ssa: SSA,
@@ -162,7 +164,9 @@ def Core(
             next_pc = inst.target
         pc = next_pc
 
-    state = CoreState(pc=pc, halted=~program.loading & (inst.op == HALT), regs=regs)
+    state = CoreState(
+        pc=pc, opcode=inst.op, halted=~program.loading & (inst.op == HALT), regs=regs
+    )
     store = Store(enabled=inst.op == STORE, addr=inst.addr, data=value[0:32])
     sub = SubscribeRequest(
         enabled=inst.op == SUBSCRIBE,

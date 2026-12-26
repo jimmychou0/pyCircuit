@@ -1,0 +1,43 @@
+{
+  "cores": {
+    "0": [
+      {"op": "MOV", "reg": 0, "imm": "0x44332211"},
+      {"op": "STORE", "reg": 0, "addr": 1020},
+      {"op": "MOV", "reg": 0, "imm": "0x88776655"},
+      {"op": "STORE", "reg": 0, "addr": 1024},
+      {"op": "MOV", "reg": 0, "imm": "0xccbbaa99"},
+      {"op": "STORE", "reg": 0, "addr": 1028},
+      {"op": "WRITE_NOTIFY", "src": 1020, "x": 1, "y": 0, "addr": 2044, "length": 9, "counter": 1},
+      {"op": "HALT"}
+    ],
+    "1": [
+      {"op": "MOV", "reg": 0, "imm": "0xddeeff00"},
+      {"op": "STORE", "reg": 0, "addr": 2052},
+      {"op": "MOV", "reg": 0, "imm": 1},
+      {"op": "SUBSCRIBE", "counter": 1, "reg": 0, "spr": 0},
+      {"op": "WAIT", "spr": 0},
+      {"op": "LOAD", "reg": 1, "addr": 2044},
+      {"op": "LOAD", "reg": 2, "addr": 2048},
+      {"op": "LOAD", "reg": 3, "addr": 2052},
+      {"op": "WRITE_NOTIFY", "src": 2044, "x": 2, "y": 0, "addr": 3068, "length": 9, "counter": 2},
+      {"op": "HALT"}
+    ],
+    "2": [
+      {"op": "MOV", "reg": 0, "imm": "0xaabbcc00"},
+      {"op": "STORE", "reg": 0, "addr": 3076},
+      {"op": "MOV", "reg": 0, "imm": 1},
+      {"op": "SUBSCRIBE", "counter": 2, "reg": 0, "spr": 0},
+      {"op": "WAIT", "spr": 0},
+      {"op": "LOAD", "reg": 1, "addr": 3068},
+      {"op": "LOAD", "reg": 2, "addr": 3072},
+      {"op": "LOAD", "reg": 3, "addr": 3076},
+      {"op": "HALT"}
+    ],
+    "3": [{"op": "HALT"}],
+    "4": [{"op": "HALT"}],
+    "5": [{"op": "HALT"}],
+    "6": [{"op": "HALT"}],
+    "7": [{"op": "HALT"}],
+    "8": [{"op": "HALT"}]
+  }
+}

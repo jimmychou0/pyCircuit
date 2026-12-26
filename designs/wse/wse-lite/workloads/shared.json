@@ -1,0 +1,23 @@
+{
+  "schema_version": "wse-lite-noc/1",
+  "topology": {"rows": 5, "cols": 8, "order": "XY", "wrap": false},
+  "injection": {"epoch": "reset_release_cycle_0", "payload_bytes_per_flit": 64},
+  "transfers": [
+    {
+      "ir_id": "tile_001",
+      "src_core": 0,
+      "dst_core": 18,
+      "start_cycle": 0,
+      "payload_bytes": 1024,
+      "flit_interval_cycles": 1
+    },
+    {
+      "ir_id": "tile_002",
+      "src_core": 4,
+      "dst_core": 26,
+      "start_cycle": 0,
+      "payload_bytes": 1024,
+      "flit_interval_cycles": 1
+    }
+  ]
+}

@@ -1,0 +1,8 @@
+{
+  "payload_bytes_per_flit": 64,
+  "input_depth": 2,
+  "hop_cycles": 1,
+  "inject_interval": 1,
+  "eject_interval": 1,
+  "arbitration": "round_robin"
+}
